@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# host-updates.d/50-kiri — update Kiri (runkiri.com, Docker-API host runtime)
+# when installed at ~/.kiri/bin/kiri.
+
+{% raw %}
+DRY_RUN="${HOST_UPDATES_DRY_RUN:-0}"
+kiri="$HOME/.kiri/bin/kiri"
+[ -x "$kiri" ] || exit 0
+
+out="$("$kiri" update --check </dev/null 2>&1)" || {
+  echo "[host-updates/50-kiri] update --check failed: $out" >&2
+  exit 1
+}
+case "$out" in *"is up to date"*) exit 0 ;; esac
+
+if [ "$DRY_RUN" = "1" ]; then
+  echo "[host-updates/50-kiri] DRY RUN: $out"
+  exit 0
+fi
+
+echo "[host-updates/50-kiri] $out; upgrading with kiri update"
+"$kiri" update </dev/null
+out="$("$kiri" update --check </dev/null 2>&1)"
+case "$out" in *"is up to date"*) exit 0 ;; esac
+echo "[host-updates/50-kiri] still not current after update: $out" >&2
+exit 1
+{% endraw %}

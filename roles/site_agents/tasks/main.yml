@@ -160,11 +160,36 @@
     mode: "0755"
   register: _jobber_notify_script
 
-- name: Install brew-fast-upgrade script
-  ansible.builtin.template:
-    src: brew-fast-upgrade.sh.j2
-    dest: "{{ site_agents_brew_fast_upgrade_script }}"
+- name: Ensure host-updates.d directory exists
+  ansible.builtin.file:
+    path: "{{ site_agents_host_updates_dir }}"
+    state: directory
     mode: "0755"
+
+- name: Install host-updates runner script
+  ansible.builtin.template:
+    src: host-updates.sh.j2
+    dest: "{{ site_agents_host_updates_script }}"
+    mode: "0755"
+
+- name: Install host-updates.d drop-in scripts
+  ansible.builtin.template:
+    src: "host-updates.d/{{ item }}.sh.j2"
+    dest: "{{ site_agents_host_updates_dir }}/{{ item }}"
+    mode: "0755"
+  loop:
+    - 10-brew
+    - 20-uv
+    - 30-npm-host
+    - 40-pnpm-host
+    - 50-kiri
+
+- name: Maintain brew-fast-upgrade compat symlink to host-updates
+  ansible.builtin.file:
+    src: "{{ site_agents_host_updates_script }}"
+    dest: "{{ site_agents_brew_fast_upgrade_script }}"
+    state: link
+    force: true
 
 - name: Install landing-health script
   ansible.builtin.template:

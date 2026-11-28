@@ -94,15 +94,18 @@ site_agents_s1_ingest_calendar_minutes: [7, 22, 37, 52]
 site_agents_s1_ingest_deadline_seconds: 3000
 site_agents_s1_ingest_nice: 10
 
-# --- jobber / brew-fast-upgrade ---------------------------------------------
+# --- jobber / host-updates (formerly brew-fast-upgrade) ----------------------
 site_agents_jobber_label: "homebrew.mxcl.jobber"
 site_agents_jobber_config: "{{ site_agents_home }}/.jobber"
 site_agents_jobber_notify_script: "{{ site_agents_bin_dir }}/jobber-notify"
 site_agents_jobber_state_dir: "{{ site_agents_state_dir }}/jobber"
 site_agents_jobber_var_dir: "{{ site_agents_homebrew_prefix }}/var/jobber/{{ site_agents_uid }}"
+site_agents_host_updates_script: "{{ site_agents_bin_dir }}/host-updates"
+site_agents_host_updates_dir: "{{ site_agents_home }}/.local/libexec/host-updates.d"
+# Compat symlink `~/.local/bin/brew-fast-upgrade -> host-updates` kept for callers using the old name.
 site_agents_brew_fast_upgrade_script: "{{ site_agents_bin_dir }}/brew-fast-upgrade"
 # Optional external volume for HOMEBREW_CACHE. Empty means the default
-# cache on the internal SSD (~/Library/Caches/Homebrew). brew-fast-upgrade
+# cache on the internal SSD (~/Library/Caches/Homebrew). host-updates.d/10-brew
 # redirects only when this path is non-empty and actually mounted.
 site_agents_brew_cache_volume: ""
 site_agents_landing_health_script: "{{ site_agents_bin_dir }}/landing-health"

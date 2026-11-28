@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# host-updates.d/40-pnpm-host — upgrade non-ADE global pnpm packages.
+# `@deepseek-ai/dsh` and its profile plugins are managed by djbclark-ade's
+# `ade-tool-updates` (`60-other-agent-clis`).
+
+export PATH="{{ site_agents_homebrew_prefix }}/bin:/usr/bin:/bin:$PATH"
+{% raw %}
+DRY_RUN="${HOST_UPDATES_DRY_RUN:-0}"
+
+command -v pnpm >/dev/null 2>&1 || { echo "[host-updates/40-pnpm-host] pnpm not installed; skipping."; exit 0; }
+command -v jq >/dev/null 2>&1 || { echo "[host-updates/40-pnpm-host] jq not installed; skipping." >&2; exit 0; }
+
+rc=0
+found=0
+while IFS= read -r pkg; do
+  [ -n "$pkg" ] || continue
+  [ "$pkg" = "pnpm" ] && continue
+  [ "$pkg" = "@deepseek-ai/dsh" ] && continue
+  found=1
+  if [ "$DRY_RUN" = "1" ]; then
+    echo "[host-updates/40-pnpm-host] DRY RUN: would upgrade ${pkg}@latest"
+    continue
+  fi
+  echo "[host-updates/40-pnpm-host] upgrading ${pkg}@latest"
+  pnpm add -g "${pkg}@latest" || rc=1
+done < <(pnpm outdated -g --json 2>/dev/null | jq -r 'keys[]?')
+
+if [ "$found" -eq 0 ]; then
+  echo "[host-updates/40-pnpm-host] nothing to upgrade."
+fi
+exit "$rc"
+{% endraw %}

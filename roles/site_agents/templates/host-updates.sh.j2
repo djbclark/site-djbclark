@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# site-djbclark — host-updates (formerly brew-fast-upgrade)
+# Modular nightly host package updater (`host-updates.d/`), keeping non-ADE
+# machine packages (Homebrew with the mandatory `paseo` fork hold, `uv` tools,
+# Homebrew-tree npm globals, non-ADE pnpm globals, Kiri) up to date until
+# tendcf takes over host package management.
+#
+# AI TUI / plugin / extension updates (`pi`, `pi update --extensions`, Paseo
+# plugins, Claude plugins, Codex, `dsh`, `macroscope`, `chrome-use`,
+# `venicecode`) live in `djbclark-ade`'s `ade-tool-updates` (`ade-updates.d/`),
+# scheduled independently via `ade-sched`.
+#
+# Usage:
+#   host-updates [--dry-run] [--list] [--only UNIT]... [--skip UNIT]...
+#
+# Drop-ins live in ~/.local/libexec/host-updates.d/ (override/mask in
+# ~/.config/host-updates.d/ via same-name executable or symlink to /dev/null).
+# Runs under the exclusive site advisory lock (brew_flock.py) and exits
+# non-zero if any unit fails so Jobber alerts loudly.
+
+export PATH="{{ site_agents_homebrew_prefix }}/bin:{{ site_agents_homebrew_prefix }}/sbin:{{ site_agents_bin_dir }}:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+
+PRIMARY_DIR="${HOST_UPDATES_DIR:-{{ site_agents_host_updates_dir }}}"
+OVERRIDE_DIR="${HOST_UPDATES_OVERRIDE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/host-updates.d}"
+LOG_DIR="${HOST_UPDATES_LOG_DIR:-{{ site_agents_state_dir }}/host-updates}"
+LOCK_BIN="{{ site_agents_home }}/ops/site-public-djbclark/bin/brew_flock.py"
+{% raw %}
+DRY_RUN=0
+LIST_ONLY=0
+ONLY_UNITS=()
+SKIP_UNITS=()
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1; shift ;;
+    --list) LIST_ONLY=1; shift ;;
+    --only)
+      [ "$#" -ge 2 ] || { echo "[host-updates] --only requires a unit name" >&2; exit 2; }
+      ONLY_UNITS+=("$2"); shift 2 ;;
+    --skip)
+      [ "$#" -ge 2 ] || { echo "[host-updates] --skip requires a unit name" >&2; exit 2; }
+      SKIP_UNITS+=("$2"); shift 2 ;;
+    -h|--help)
+      echo "usage: host-updates [--dry-run] [--list] [--only UNIT]... [--skip UNIT]..."
+      exit 0 ;;
+    *)
+      echo "[host-updates] unknown option: $1" >&2
+      exit 2 ;;
+  esac
+done
+
+if [ -t 0 ]; then INTERACTIVE=1; else INTERACTIVE=0; fi
+export HOST_UPDATES_DRY_RUN="$DRY_RUN" INTERACTIVE
+
+matches_list() {
+  local name="$1"; shift
+  local stripped="${name#[0-9][0-9]-}"
+  local pat
+  for pat in "$@"; do
+    if [ "$name" = "$pat" ] || [ "$stripped" = "$pat" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+is_valid_unit_name() {
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]
+}
+
+discover_units() {
+  local names=() entry name path
+  [ -d "$PRIMARY_DIR" ] || { echo "[host-updates] missing drop-in dir: $PRIMARY_DIR" >&2; return 2; }
+
+  for entry in "$PRIMARY_DIR"/*; do
+    [ -e "$entry" ] || continue
+    name="$(basename "$entry")"
+    is_valid_unit_name "$name" || continue
+    [ -f "$entry" ] && [ -x "$entry" ] || continue
+    names+=("$name")
+  done
+
+  if [ -d "$OVERRIDE_DIR" ]; then
+    for entry in "$OVERRIDE_DIR"/*; do
+      [ -e "$entry" ] || [ -L "$entry" ] || continue
+      name="$(basename "$entry")"
+      is_valid_unit_name "$name" || continue
+      names+=("$name")
+    done
+  fi
+
+  if [ "${#names[@]}" -eq 0 ]; then
+    return 0
+  fi
+
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    if [ -L "$OVERRIDE_DIR/$name" ] && [ "$(greadlink -f "$OVERRIDE_DIR/$name" 2>/dev/null || true)" = "/dev/null" ]; then
+      printf '%s\tmasked\t/dev/null\n' "$name"
+    elif [ -f "$OVERRIDE_DIR/$name" ] && [ -x "$OVERRIDE_DIR/$name" ]; then
+      printf '%s\toverride\t%s\n' "$name" "$OVERRIDE_DIR/$name"
+    elif [ -f "$PRIMARY_DIR/$name" ] && [ -x "$PRIMARY_DIR/$name" ]; then
+      printf '%s\trepo\t%s\n' "$name" "$PRIMARY_DIR/$name"
+    fi
+  done < <(printf '%s\n' "${names[@]}" | LC_ALL=C gsort -u)
+}
+
+if [ "$LIST_ONLY" -eq 1 ]; then
+  discover_units
+  exit 0
+fi
+
+mkdir -p "$LOG_DIR"
+LOG_FILE="$LOG_DIR/run.log"
+# Keep at most four 5 MiB files (~20 MiB total), including the active log.
+if [ -f "$LOG_FILE" ] && [ "$(gstat -c '%s' "$LOG_FILE")" -ge 5242880 ]; then
+  for n in 3 2 1; do
+    [ -f "$LOG_FILE.$n" ] && mv -f "$LOG_FILE.$n" "$LOG_FILE.$((n + 1))"
+  done
+  mv -f "$LOG_FILE" "$LOG_FILE.1"
+fi
+exec > >(gtee -a "$LOG_FILE") 2>&1
+STARTED_AT="$(gdate -u '+%Y-%m-%dT%H:%M:%SZ')"
+trap 'rc=$?; echo "[$(gdate -u +%Y-%m-%dT%H:%M:%SZ)] [host-updates] finished rc=$rc"; exit "$rc"' EXIT
+echo "[$STARTED_AT] [host-updates] started (dry_run=$DRY_RUN interactive=$INTERACTIVE)"
+
+run_all_units() {
+  local rc=0 name source path unit_rc=0 matched=0
+  local failed_units=()
+
+  while IFS=$'\t' read -r name source path; do
+    [ -n "$name" ] || continue
+    if [ "${#ONLY_UNITS[@]}" -gt 0 ] && ! matches_list "$name" "${ONLY_UNITS[@]}"; then
+      continue
+    fi
+    if [ "${#SKIP_UNITS[@]}" -gt 0 ] && matches_list "$name" "${SKIP_UNITS[@]}"; then
+      echo "[host-updates] skipping $name (--skip)"
+      continue
+    fi
+    matched=1
+    if [ "$source" = "masked" ]; then
+      echo "[host-updates] skipping $name (masked via $OVERRIDE_DIR/$name -> /dev/null)"
+      continue
+    fi
+    echo "[host-updates] === unit $name ($source) ==="
+    unit_rc=0
+    if [ "$INTERACTIVE" = "1" ]; then
+      "$path" || unit_rc=$?
+    else
+      "$path" </dev/null || unit_rc=$?
+    fi
+    if [ "$unit_rc" -ne 0 ]; then
+      echo "[host-updates] ERROR: unit $name exited $unit_rc"
+      failed_units+=("$name($unit_rc)")
+      rc=1
+    fi
+  done < <(discover_units)
+
+  if [ "${#ONLY_UNITS[@]}" -gt 0 ] && [ "$matched" -eq 0 ]; then
+    echo "[host-updates] ERROR: no units matched --only ${ONLY_UNITS[*]}" >&2
+    return 2
+  fi
+  if [ "${#failed_units[@]}" -gt 0 ]; then
+    echo "[host-updates] failed units: ${failed_units[*]}" >&2
+  fi
+  return "$rc"
+}
+
+if [ "$DRY_RUN" -eq 0 ] && [ -x "$LOCK_BIN" ]; then
+  "$LOCK_BIN" -- bash -c '
+    set -euo pipefail
+    '"$(declare -f matches_list is_valid_unit_name discover_units run_all_units)"'
+    '"$(declare -p PRIMARY_DIR OVERRIDE_DIR DRY_RUN INTERACTIVE ONLY_UNITS SKIP_UNITS)"'
+    run_all_units
+  '
+  exit $?
+else
+  run_all_units
+  exit $?
+fi
+{% endraw %}

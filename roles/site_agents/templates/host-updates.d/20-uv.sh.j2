@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# host-updates.d/20-uv — upgrade all PyPI-installed uv tools and verify clean.
+
+export PATH="{{ site_agents_homebrew_prefix }}/bin:{{ site_agents_bin_dir }}:/usr/bin:/bin:$PATH"
+{% raw %}
+DRY_RUN="${HOST_UPDATES_DRY_RUN:-0}"
+
+command -v uv >/dev/null 2>&1 || { echo "[host-updates/20-uv] uv not installed; skipping."; exit 0; }
+
+uv_outdated_tools() {
+  uv tool list --outdated --show-version-specifiers 2>/dev/null |
+    ggrep -E '^[^- ].* \[latest: ' | ggrep -vE '\[required: (file:|git\+|/)' || true
+}
+
+if [ "$DRY_RUN" = "1" ]; then
+  out="$(uv_outdated_tools)"
+  if [ -n "$out" ]; then
+    echo "[host-updates/20-uv] DRY RUN: outdated uv tools:"
+    echo "$out"
+  else
+    echo "[host-updates/20-uv] DRY RUN: all uv tools up to date"
+  fi
+  exit 0
+fi
+
+uv tool upgrade --all
+remaining="$(uv_outdated_tools)"
+if [ -n "$remaining" ]; then
+  echo "[host-updates/20-uv] outdated uv tools remain:" >&2
+  echo "$remaining" >&2
+  exit 1
+fi
+exit 0
+{% endraw %}

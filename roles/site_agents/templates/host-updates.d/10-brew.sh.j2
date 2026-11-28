@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# host-updates.d/10-brew — Homebrew formulae/casks (--greedy), stale service &
+# launchd restarts, Google Chrome graceful restart, and cache cleanup.
+# Mandatory fork hold: `paseo` is ALWAYS held regardless of any skip override.
+
+export PATH="{{ site_agents_homebrew_prefix }}/bin:{{ site_agents_homebrew_prefix }}/sbin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+
+BREW_CACHE_VOLUME="{{ site_agents_brew_cache_volume }}"
+if [ -n "$BREW_CACHE_VOLUME" ] && mount | ggrep -q " on ${BREW_CACHE_VOLUME} "; then
+  export HOMEBREW_CACHE="$BREW_CACHE_VOLUME/Caches/Homebrew"
+else
+  BREW_CACHE_VOLUME=""
+fi
+
+{% raw %}
+DRY_RUN="${HOST_UPDATES_DRY_RUN:-0}"
+MAX_ATTEMPTS="${HOST_UPDATES_BREW_MAX_ATTEMPTS:-${BREW_FAST_UPGRADE_MAX_ATTEMPTS:-3}}"
+RETRY_DELAY_SECS=10
+INTERACTIVE="${INTERACTIVE:-0}"
+
+run_brew_update() {
+  local update_output update_rc attempt
+  update_rc=0
+  for attempt in 1 2 3; do
+    update_rc=0
+    update_output="$(brew update 2>&1)" || update_rc=$?
+    [ "$update_rc" -eq 0 ] && break
+    echo "$update_output"
+    if [ "$attempt" -lt 3 ]; then
+      echo "[host-updates/10-brew] brew update failed (attempt $attempt/3); retrying in 15s..."
+      sleep 15
+    fi
+  done
+  [ "$update_rc" -eq 0 ] || return "$update_rc"
+  echo "$update_output"
+}
+
+sudo_casks() {
+  [ "$INTERACTIVE" = "1" ] && return 0
+  brew info --json=v2 --installed 2>/dev/null | jq -r '
+    .casks[] | select([.artifacts[] | keys[]] | any(. == "pkg" or . == "installer")) | .token'
+}
+
+missing_app_casks() {
+  local token path
+  brew info --json=v2 --installed 2>/dev/null | jq -r '
+    .casks[] | .token as $t | .artifacts[]? | objects | select(.app) |
+    "\($t)\t\(.app[1].target? // ("/Applications/" + .app[0]))"' |
+    while IFS=$'\t' read -r token path; do
+      [ -e "$path" ] || echo "$token"
+    done | gsort -u
+}
+
+# Casks never upgraded by this script, even by hand. `paseo` is mandatory even
+# with an empty or custom override (we run a patched Desktop fork).
+held_casks() {
+  printf '%s\n' ${HOST_UPDATES_SKIP_CASKS:-${BREW_FAST_UPGRADE_SKIP_CASKS:-}} paseo ${MISSING_APP_CASKS:-}
+}
+
+brew_outdated_upgradable() {
+  local skip
+  skip="$(sudo_casks; held_casks)"
+  { brew outdated --formula --quiet 2>/dev/null; brew outdated --cask --greedy --quiet 2>/dev/null; } |
+    gawk 'NR == FNR { if ($0 != "") skipset[$0] = 1; next } { short = $0; sub(/^.*\//, "", short); if (!(short in skipset)) print }' \
+      <(printf '%s\n' "$skip") -
+}
+
+report_sudo_casks() {
+  local skip pending held
+  skip="$(sudo_casks)"
+  if [ -n "$skip" ]; then
+    pending="$(brew outdated --cask --greedy --quiet 2>/dev/null | ggrep -Fx -f <(printf '%s\n' "$skip") || true)"
+    [ -n "$pending" ] && echo "[host-updates/10-brew] needs sudo, left for an interactive run (host-updates from a terminal): $(printf '%s ' $pending)"
+  fi
+  skip="$(held_casks)"
+  if [ -n "$skip" ]; then
+    held="$(brew outdated --cask --greedy --quiet 2>/dev/null | ggrep -Fx -f <(printf '%s\n' "$skip") || true)"
+    [ -n "$held" ] && echo "[host-updates/10-brew] held, not upgraded (HOST_UPDATES_SKIP_CASKS, or app missing from disk): $(printf '%s ' $held)"
+  fi
+  return 0
+}
+
+unquarantine_casks() {
+  local cask root
+  root="$(brew --caskroom 2>/dev/null)" || return 0
+  for cask in ${HOST_UPDATES_UNQUARANTINE_CASKS:-${BREW_FAST_UPGRADE_UNQUARANTINE_CASKS:-kotlin-lsp}}; do
+    [ -d "$root/$cask" ] || continue
+    if xattr -rl "$root/$cask" 2>/dev/null | ggrep -q com.apple.quarantine; then
+      xattr -dr com.apple.quarantine "$root/$cask" 2>/dev/null || true
+      echo "[host-updates/10-brew] cleared Gatekeeper quarantine on cask: $cask"
+    fi
+  done
+}
+
+run_brew_pass() {
+  local chrome_outdated=0 chrome_running=0 rc=0 outdated
+
+  if brew outdated --cask google-chrome 2>/dev/null | ggrep -q "google-chrome"; then
+    chrome_outdated=1
+  fi
+  if pgrep -x "Google Chrome" >/dev/null 2>&1; then
+    chrome_running=1
+  fi
+
+  if ! run_brew_update; then
+    echo "[host-updates/10-brew] brew update failed; skipping brew upgrade this pass."
+    return 1
+  fi
+
+  outdated="$(brew_outdated_upgradable)"
+  if [ -n "$outdated" ]; then
+    # shellcheck disable=SC2086
+    brew upgrade --greedy $outdated || rc=1
+  else
+    echo "[host-updates/10-brew] brew: nothing to upgrade."
+  fi
+  report_sudo_casks
+  unquarantine_casks
+
+  if [ "$chrome_outdated" -eq 1 ] && [ "$chrome_running" -eq 1 ]; then
+    echo "[host-updates/10-brew] Google Chrome was upgraded while running. Restarting gracefully..."
+    osascript -e 'tell application "Google Chrome" to quit' 2>/dev/null || true
+    local count=0
+    while pgrep -x "Google Chrome" >/dev/null 2>&1; do
+      sleep 1
+      count=$((count + 1))
+      if [ "$count" -ge 15 ]; then
+        echo "[host-updates/10-brew] Google Chrome did not exit within 15s. Force killing..."
+        pkill -x "Google Chrome" 2>/dev/null || true
+        sleep 2
+        break
+      fi
+    done
+    echo "[host-updates/10-brew] Relaunching Google Chrome..."
+    open -a "Google Chrome"
+  fi
+  return "$rc"
+}
+
+restart_stale_brew_services() {
+  local rc=0 svc user pid exe skip name
+  command -v jq >/dev/null 2>&1 || { echo "[host-updates/10-brew] jq not found; skipping stale-service check." >&2; return 0; }
+  while IFS=$'\t' read -r svc user; do
+    [ -n "$svc" ] || continue
+    skip=0
+    for name in ${HOST_UPDATES_SKIP_RESTART:-${BREW_FAST_UPGRADE_SKIP_RESTART:-}}; do [ "$name" = "$svc" ] && skip=1; done
+    pid="$(brew services info "$svc" --json 2>/dev/null | jq -r '.[0].pid // empty')"
+    [ -n "$pid" ] || continue
+    exe="$(lsof -a -p "$pid" -d txt -Fn 2>/dev/null | gsed -n 's/^n//p' | ggrep -m1 -E '/(Cellar|Caskroom)/' || true)"
+    [ -n "$exe" ] || continue
+    [ -e "$exe" ] && continue
+    if [ "$skip" -eq 1 ]; then
+      echo "[host-updates/10-brew] stale service $svc (pid $pid runs deleted $exe) — skipped"
+      continue
+    fi
+    if [ "$user" != "$(id -un)" ]; then
+      echo "[host-updates/10-brew] stale service $svc runs as $user (pid $pid, deleted $exe); restart manually: sudo brew services restart $svc"
+      rc=1; continue
+    fi
+    if [ "${HOST_UPDATES_RESTART_DRY_RUN:-${BREW_FAST_UPGRADE_RESTART_DRY_RUN:-0}}" = "1" ]; then
+      echo "[host-updates/10-brew] DRY RUN: would restart stale service $svc (pid $pid runs deleted $exe)"
+      continue
+    fi
+    echo "[host-updates/10-brew] restarting stale service $svc (pid $pid runs deleted $exe)"
+    if brew services restart "$svc" >/dev/null 2>&1; then
+      sleep 2
+      if [ "$(brew services info "$svc" --json 2>/dev/null | jq -r '.[0].running')" = "true" ]; then
+        echo "[host-updates/10-brew] restarted $svc OK"
+      else
+        echo "[host-updates/10-brew] ERROR: $svc not running after restart"; rc=1
+      fi
+    else
+      echo "[host-updates/10-brew] ERROR: brew services restart $svc failed"; rc=1
+    fi
+  done < <(brew services list --json 2>/dev/null | jq -r '.[] | select(.status == "started" or .status == "scheduled") | [.name, (.user // "")] | @tsv')
+  return "$rc"
+}
+
+restart_stale_launchd_jobs() {
+  local rc=0 uid pid label exe skip name
+  uid="$(id -u)"
+  while IFS=$'\t' read -r pid _ label; do
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    case "$label" in homebrew.mxcl.* | application.*) continue ;; esac
+    exe="$(lsof -a -p "$pid" -d txt -Fn 2>/dev/null | gsed -n 's/^n//p' | ggrep -m1 -E '/(Cellar|Caskroom)/' || true)"
+    [ -n "$exe" ] || continue
+    [ -e "$exe" ] && continue
+    skip=0
+    for name in ${HOST_UPDATES_SKIP_RESTART:-${BREW_FAST_UPGRADE_SKIP_RESTART:-}}; do [ "$name" = "$label" ] && skip=1; done
+    if [ "$skip" -eq 1 ]; then
+      echo "[host-updates/10-brew] stale launchd job $label (pid $pid runs deleted $exe) — skipped"
+      continue
+    fi
+    if [ "${HOST_UPDATES_RESTART_DRY_RUN:-${BREW_FAST_UPGRADE_RESTART_DRY_RUN:-0}}" = "1" ]; then
+      echo "[host-updates/10-brew] DRY RUN: would kickstart stale launchd job $label (pid $pid runs deleted $exe)"
+      continue
+    fi
+    echo "[host-updates/10-brew] restarting stale launchd job $label (pid $pid runs deleted $exe)"
+    if launchctl kickstart -k "gui/$uid/$label" >/dev/null 2>&1; then
+      echo "[host-updates/10-brew] restarted $label OK"
+    else
+      echo "[host-updates/10-brew] ERROR: launchctl kickstart -k gui/$uid/$label failed"; rc=1
+    fi
+  done < <(launchctl list 2>/dev/null | gtail -n +2)
+  return "$rc"
+}
+
+MISSING_APP_CASKS="$(missing_app_casks)"
+
+if [ "$DRY_RUN" = "1" ]; then
+  outdated="$(brew_outdated_upgradable)"
+  if [ -n "$outdated" ]; then
+    echo "[host-updates/10-brew] DRY RUN: would upgrade: $(printf '%s ' $outdated)"
+  else
+    echo "[host-updates/10-brew] DRY RUN: nothing to upgrade"
+  fi
+  report_sudo_casks
+  exit 0
+fi
+
+rc=1
+stale_rc=0
+for attempt in $(gseq 1 "$MAX_ATTEMPTS"); do
+  echo "[host-updates/10-brew] attempt $attempt/$MAX_ATTEMPTS"
+  if ! run_brew_pass; then
+    echo "[host-updates/10-brew] brew pass failed on attempt $attempt"
+  fi
+  if ! restart_stale_brew_services; then
+    echo "[host-updates/10-brew] stale brew service(s) could not be restarted on attempt $attempt"
+    stale_rc=1
+  fi
+  if ! restart_stale_launchd_jobs; then
+    echo "[host-updates/10-brew] stale launchd job(s) could not be restarted on attempt $attempt"
+    stale_rc=1
+  fi
+
+  remaining="$(brew_outdated_upgradable)"
+  if [ -z "$remaining" ]; then
+    echo "[host-updates/10-brew] Verification passed: nothing outdated remains (attempt $attempt)."
+    rc="$stale_rc"
+    break
+  fi
+  echo "[host-updates/10-brew] outdated brew items remain: $(printf '%s ' $remaining)"
+  if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+    sleep "$RETRY_DELAY_SECS"
+  fi
+done
+
+# Unconditional default downloads cache purge (+ stale api when volume mounted).
+downloads_cache="$HOME/Library/Caches/Homebrew/downloads"
+if [ -d "$downloads_cache" ]; then
+  before_size="$(gdu -sh "$downloads_cache" 2>/dev/null | gcut -f1)"
+  gfind "$downloads_cache" -mindepth 1 -delete
+  echo "[host-updates/10-brew] purged $downloads_cache (was $before_size)"
+fi
+if [ -n "$BREW_CACHE_VOLUME" ] && [ -d "$HOME/Library/Caches/Homebrew/api" ]; then
+  gfind "$HOME/Library/Caches/Homebrew/api" -mindepth 1 -delete
+  echo "[host-updates/10-brew] purged stale $HOME/Library/Caches/Homebrew/api"
+fi
+
+exit "$rc"
+{% endraw %}

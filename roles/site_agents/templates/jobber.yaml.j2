@@ -10,13 +10,15 @@ resultSinks:
     maxAgeDays: 14
 
 jobs:
-  brew-fast-upgrade:
-    cmd: {{ site_agents_brew_fast_upgrade_script }}
+  host-updates:
+    cmd: {{ site_agents_host_updates_script }}
     # 03:10 (was 03:00 until 2026-10-10): the first brew update was still
     # fetching at the known ~03:01 nightly Wi-Fi blip and failed every tap
     # in 14 of 46 logged runs. 03:10 clears the blip and still finishes
-    # before mac-dns-apply at 03:30 (typical run ~12 min). Jobber cron is
-    # seconds-first: 0 10 3 = 03:10:00.
+    # before mac-dns-apply at 03:30 and ade-tool-updates at 04:30. Renamed from
+    # brew-fast-upgrade to host-updates (with host-updates.d/ drop-ins) on
+    # 2026-11-28 after ADE AI TUI/plugin updates moved to djbclark-ade's
+    # ade-tool-updates (ade-sched). Jobber cron is seconds-first: 0 10 3 = 03:10:00.
     time: 0 10 3 * * *
     # Continue, never Backoff (2026-10-24): Backoff skips later scheduled runs
     # after a failed one and eventually stops the job (status Failed). With a
