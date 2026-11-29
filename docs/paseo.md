@@ -9,9 +9,9 @@ more, each in its own worktree) and desktop, web, Android/iOS and CLI clients co
    tailnet with `tailscale serve --https=7263`. Never `tailscale funnel`, never a public port.
    On the Mac only, tailnet HTTPS **3333** is an alias of 7263 (djbclark, 2026-11-21): a second
    `tailscale serve --https=3333` front for the same loopback daemon; 7263 stays so no client breaks.
-2. **No daemon password and no relay** (app.paseo.sh): the tailnet is the boundary
-   ([agents-vps-primary.md](agents-vps-primary.md)). Paseo runs commands for anyone who reaches it. On the
-   Mac a Tailscale grant narrows that to the operator's own devices (below).
+2. **The Paseo relay is disabled.** Remote clients connecting to Big Mac on either HTTPS port
+   must use the daemon password. See the
+   [November 28 authentication amendment](#d19a-amendment--danndclarkus-wake-route--daemon-password-operator-ruling-2026-11-28).
 3. Linux builds happen in Forgejo CI, never on a host: [forgejo.mit.edu/djbclark/paseo-nix](https://forgejo.mit.edu/djbclark/paseo-nix)
    packs the npm release into a hash-pinned tarball and carries the NixOS module (`services.paseo`).
 4. Voice mode and dictation are off on the servers (`speech.enable = false`): on, the daemon downloads about
@@ -43,8 +43,10 @@ after `pm clear`); djbclark will debug it later.
 
 ## Who may reach the Mac's daemon (Tailscale grant, 2026-11-21)
 
-The daemon has no password, so on the Mac the boundary is a tailnet grant, not the whole tailnet (djbclark,
-2026-11-21). The former single grant `* -> * ip *` was split three ways, keeping all other access as it was:
+A Tailscale grant restricts network access to Big Mac on TCP ports `3333` and `7263`. Remote clients
+also need the daemon password described in the
+[November 28 authentication amendment](#d19a-amendment--danndclarkus-wake-route--daemon-password-operator-ruling-2026-11-28).
+The former single grant `* -> * ip *` was split three ways, keeping all other access as it was:
 
 1. `* -> *` on every TCP port except 3333 and 7263, plus all UDP and ICMP (grant `ip: "*"` means TCP, UDP and ICMP).
 2. `* -> ipset:all-but-mac` on tcp 7263 and 3333: the other Paseo daemons (vps-hub, get) stay reachable.
