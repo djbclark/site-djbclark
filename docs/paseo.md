@@ -22,7 +22,7 @@ more, each in its own worktree) and desktop, web, Android/iOS and CLI clients co
 | Host | Daemon | Runs as | URL (tailnet only) | Config |
 | --- | --- | --- | --- | --- |
 | bigmac | Paseo.app (`brew install --cask paseo`) starts and owns it; LaunchAgent `com.djbclark.paseo-desktop` opens the app hidden at login and `keepRunningAfterQuit` keeps the daemon up after quitting (djbclark, 2026-10-18) | djbclark | https://bigmac.greyhound-sidemirror.ts.net:7263 and (alias, same daemon) https://bigmac.greyhound-sidemirror.ts.net:3333 | `roles/paseo_desktop` (`just paseo-desktop-apply`; `just paseo-desktop-check` first): `~/.paseo/config.json` keys, one serve per `paseo_desktop_serve_ports` entry (7263, 3333) and the LaunchAgent |
-| vps-primary | `services.paseo` (systemd `paseo.service`) | djbclark, using the agent logins in `/home/djbclark` ([agents-vps-primary.md](agents-vps-primary.md)); state `/home/djbclark/.paseo` | https://vps-primary.greyhound-sidemirror.ts.net:7263 | `nixos/vps-primary/configuration.nix`; Paseo and its agents run in `agents.slice` (MemoryMax 3G) |
+| vps-hub | `services.paseo` (systemd `paseo.service`) | djbclark, using the agent logins in `/home/djbclark` ([agents-vps-primary.md](agents-vps-primary.md)); state `/home/djbclark/.paseo` | https://vps-hub.greyhound-sidemirror.ts.net:7263 | `nixos/vps-hub/configuration.nix`; Paseo and its agents run in `agents.slice` (MemoryMax 3G) |
 | get.sipb.cloud | `services.paseo` in the image (`hostName = "get"`: clients would show the container ID) | djbclark; state `~/.paseo` on `/persist` | https://get.greyhound-sidemirror.ts.net:7263 | `~/src/get` `nixos/paseo.nix`; the TSI port shim is preloaded; get's Tailscale shields are down for this (get `docs/runbook.md` 8.4) |
 
 Clients: the Mac app adds the other two as hosts (Settings, Add host, Direct connection, `<name>.greyhound-sidemirror.ts.net`,
@@ -44,7 +44,7 @@ The daemon has no password, so on the Mac the boundary is a tailnet grant, not t
 2026-11-21). The former single grant `* -> * ip *` was split three ways, keeping all other access as it was:
 
 1. `* -> *` on every TCP port except 3333 and 7263, plus all UDP and ICMP (grant `ip: "*"` means TCP, UDP and ICMP).
-2. `* -> ipset:all-but-mac` on tcp 7263 and 3333: the other Paseo daemons (vps-primary, get) stay reachable.
+2. `* -> ipset:all-but-mac` on tcp 7263 and 3333: the other Paseo daemons (vps-hub, get) stay reachable.
    The ipset lists the tailnet ranges and the approved subnet and app-connector routes, minus the Mac;
    **add any newly approved subnet route to it.**
 3. `ipset:paseo-mac-clients -> ipset:mac` on tcp 7263 and 3333: this Mac, the operator's other Mac
@@ -75,7 +75,7 @@ the plain "handoff" and "second opinion" stay with the `handoff` skill and `acp-
 1. Bump `pins.env` and relock `bundle/` in paseo-nix, push: the `build` workflow publishes a tarball and prints
    `PIN paseo <url> <hash>`; put that in `pkgs/pins.json` and push.
 2. Build the checks on the runner: hyades-nix-build's `nix-build` workflow with `repo=https://forgejo.mit.edu/djbclark/paseo-nix.git`.
-3. Update the consumers on the runner too (`update=paseo-nix`, `attrs=none` to only lock; it prints the new `flake.lock`): vps-primary
+3. Update the consumers on the runner too (`update=paseo-nix`, `attrs=none` to only lock; it prints the new `flake.lock`): vps-hub
    (`dir=nixos`, then promote, [nixos-in-git.md](nixos-in-git.md)) and get.sipb.cloud (its `paseo-nix` input is pinned by `rev`;
    deploy with `scripts/deploy`). Deploy only the pushed branch head (`~/CLAUDE.md` 36: rebuilds are shared).
 4. The Mac app updates itself (or `brew upgrade --cask paseo`). Keep the daemons on one version: the apps talk

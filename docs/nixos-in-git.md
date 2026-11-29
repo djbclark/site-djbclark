@@ -1,23 +1,22 @@
-# NixOS configuration in git (vps-primary)
+# NixOS configuration in git (vps-hub)
 
-Since 2026-10-13 vps-primary builds its configuration **from git**, not from `/etc/nixos`.
-Before that, `nixos/vps-primary/configuration.nix` was a tracked copy that was `scp`-ed onto
-the host: nothing stopped the copy and the host from drifting apart.
+The live VPS pulls configuration from the Git promotion branch. The former
+Hetzner host, vps-primary, is retired from active service.
 
 ## How it works
 
-1. `nixos/flake.nix` + `nixos/flake.lock` define `nixosConfigurations.vps-primary`
-   (modules: `nixos/vps-primary/configuration.nix`, `hardware-configuration.nix`).
+1. `nixos/flake.nix` + `nixos/flake.lock` define `nixosConfigurations.vps-hub`
+   (modules: `nixos/vps-hub/configuration.nix`, `disko.nix`).
 2. The host's `system.autoUpgrade` pulls
-   `github:djbclark/site-djbclark/deploy-vps-primary?dir=nixos#vps-primary` (this repo is
+   `github:djbclark/site-djbclark/deploy-vps-hub?dir=nixos#vps-hub` (this repo is
    public, so no credentials) every night at 04:00 UTC (plus a random delay of up to 45 min).
-3. **`deploy-vps-primary` is a promotion branch**, not `master`. Many agents commit to
+3. **`deploy-vps-hub` is a promotion branch**, not `master`. Many agents commit to
    `master`, and an unattended host that also reboots itself must not run whatever landed
    there. A config change reaches the host only when someone moves the branch:
 
    ```bash
-   git push origin master:deploy-vps-primary     # promote
-   ssh vps-ts systemctl start nixos-upgrade      # apply now (else the 04:00 run applies it)
+   git push origin master:deploy-vps-hub     # promote
+   ssh vps-hub systemctl start nixos-upgrade      # apply now (else the 04:00 run applies it)
    ```
 
    It is a fast-forward as long as nobody commits to the branch directly; do not.
@@ -25,8 +24,8 @@ the host: nothing stopped the copy and the host from drifting apart.
 5. nixpkgs is **exactly `flake.lock`** (textbook: the lock names what is deployed). A weekly
    workflow, `.github/workflows/nixos-lock-update.yml` (Mondays 02:23 UTC, also runnable with
    `gh workflow run nixos-lock-update.yml`), does: `nix flake update`, then **builds the whole
-   vps-primary system on the runner as the gate**, commits the lock to `master`, and
-   fast-forwards `deploy-vps-primary` to it **only if nothing else under `nixos/` is waiting
+   vps-hub system on the runner as the gate**, commits the lock to `master`, and
+   fast-forwards `deploy-vps-hub` to it **only if nothing else under `nixos/` is waiting
    there** (a pending config change is never promoted for you). The host's 04:00 run then
    applies it. Until the first scheduled run the lock is the revision the host already had.
 6. **It does not fail quietly.** Any failed run, and any bump that is built but not promoted
@@ -48,9 +47,9 @@ the host: nothing stopped the copy and the host from drifting apart.
    README, so a bare `nixos-rebuild switch` fails instead of deploying stale config (checked:
    "file 'nixos-config' was not found"). The pre-flake files are in `/root/etc-nixos-pre-flake/`.
 2. Edit `nixos/` in the repo, commit, push `master`, then promote. Rollback of a config:
-   `git push -f origin <good-commit>:deploy-vps-primary` and `systemctl start nixos-upgrade`,
+   `git push -f origin <good-commit>:deploy-vps-hub` and `systemctl start nixos-upgrade`,
    or switch the host back to a known generation (below), or pick an older generation in GRUB
-   from the Hetzner console.
+   from the Contabo console.
 
    **Host rollback: do not use `nixos-rebuild switch --rollback`.** It re-execs through
    `<nixpkgs/nixos>`, and these flake hosts have no channel; in a systemd unit there is no
@@ -95,7 +94,7 @@ the host: nothing stopped the copy and the host from drifting apart.
      shell and type the command into it.
 3. A change that evaluates and builds but is wrong (locks out SSH, breaks the firewall) is not
    caught by the build. The unit applies it live. Check a risky change with a dry build first:
-   on the host, `nixos-rebuild build --flake path:<copy>#vps-primary` (the lock decides nixpkgs), then `nix store diff-closures /run/current-system ./result`
+   on the host, `nixos-rebuild build --flake path:<copy>#vps-hub` (the lock decides nixpkgs), then `nix store diff-closures /run/current-system ./result`
    (what was done for the migration; the Mac has no Nix). The weekly workflow does this build
    for lock bumps automatically.
 4. Secrets never go in `nixos/` as plain text: the Nix store is world-readable and this repo is
@@ -107,14 +106,14 @@ the host: nothing stopped the copy and the host from drifting apart.
 5. **Lock and build on Forgejo CI, not on the host** (djbclark, 2026-10-18: faster): hyades-nix-build's `nix-build`
    workflow with `repo=https://github.com/djbclark/site-djbclark.git`, `dir=nixos`, `update='<input> ...'`
    (runs `nix flake update` and prints the new `flake.lock` as base64 between `LOCK-BEGIN`/`LOCK-END`) and
-   `attrs=nixosConfigurations.vps-primary.config.system.build.toplevel`. One run locks and proves the
+   `attrs=nixosConfigurations.vps-hub.config.system.build.toplevel`. One run locks and proves the
    build; commit the printed lock to `master`.
 6. **Rebuilds are shared** (`~/CLAUDE.md` 36): several agents change `nixos/`. Fold other agents' pending
    input bumps into yours (for example `update='paseo-nix <other-input>'`),
    promote `master`'s head only, tell the agents waiting on it, and check
    `nixos-version --configuration-revision` afterwards.
 
-## What the migration changed on the host
+## Historical migration on vps-primary
 
 1. `system.copySystemConfiguration` removed (unsupported with flakes); `nix.settings.
    experimental-features` now enables `nix-command flakes`.
