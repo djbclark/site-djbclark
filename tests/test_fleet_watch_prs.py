@@ -27,7 +27,7 @@ import json, os, re, sys
 home = os.environ["HOME"]
 args = sys.argv[1:]
 shown = " ".join(a if not a.startswith("query=") else "query" for a in args)
-if any("issueOrPullRequest" in a for a in args):
+if any("issueOrPullRequest" in a for a in args) or any("discussion(" in a and "comments(" not in a for a in args):
     shown = shown.replace("graphql", "verify", 1)  # add-time kind check: not a watch fetch
 with open(home + "/gh_calls", "a") as log:
     log.write(shown + "\\n")
@@ -63,12 +63,18 @@ if "issueOrPullRequest" in query:
         else:
             kind = data.get("unknown", "PullRequest")
         out["x" + n] = {"__typename": kind} if kind else None
+elif "discussion(" in query and "comments(" not in query:
+    for n in re.findall(r"d(\\d+): discussion", query):
+        node = data.get("discussions", {}).get(repo, {}).get(n)
+        out["d" + n] = {"__typename": "Discussion"} if node is not None else None
 else:
     open(home + "/last_query", "w").write(query)
     for n in re.findall(r"p(\\d+): pullRequest", query):
         out["p" + n] = data["repos"].get(repo, {}).get(n)
     for n in re.findall(r"i(\\d+): issue", query):
         out["i" + n] = data.get("issues", {}).get(repo, {}).get(n)
+    for n in re.findall(r"d(\\d+): discussion", query):
+        out["d" + n] = data.get("discussions", {}).get(repo, {}).get(n)
 print(json.dumps({"data": {"repository": out}}))
 '''
 
@@ -100,6 +106,26 @@ def issue(state="OPEN", reason=None, comments=(), reopens=()):
         "comments": {"nodes": [{"id": i, "createdAt": "2026-11-21T00:00:00Z", "body": SECRET,
                                 "author": {"login": who} if who else None} for i, who in comments]},
         "timelineItems": {"nodes": [{"__typename": "ReopenedEvent", "id": i} for i in reopens]},
+    }
+
+
+def discussion(closed=False, reason=None, answered=False, comments=()):
+    """Canned Discussion node. comments: (id, login) or (id, login, [(reply_id, reply_login), ...])."""
+    nodes = []
+    for item in comments:
+        cid, who = item[0], item[1]
+        reps = item[2] if len(item) > 2 else ()
+        nodes.append({
+            "id": cid, "createdAt": "2026-11-28T00:00:00Z", "body": SECRET,
+            "author": {"login": who} if who else None,
+            "replies": {"nodes": [{"id": rid, "createdAt": "2026-11-28T01:00:00Z", "body": SECRET,
+                                   "author": {"login": rwho} if rwho else None} for rid, rwho in reps]},
+        })
+    return {
+        "closed": closed, "stateReason": reason,
+        "isAnswered": answered, "answerChosenAt": "2026-11-28T02:00:00Z" if answered else None,
+        "url": "https://evil.invalid/" + SECRET, "title": SECRET, "body": SECRET,
+        "comments": {"nodes": nodes},
     }
 
 
@@ -153,6 +179,11 @@ class Harness(unittest.TestCase):
     def serve_issues(self, **repos) -> None:
         """repos: {"o/r": {number: Issue node or None}}; replaces the served issues."""
         self.data["issues"] = {r: {str(n): v for n, v in items.items()} for r, items in repos.items()}
+        (self.home / "gh_data.json").write_text(json.dumps(self.data))
+
+    def serve_discussions(self, **repos) -> None:
+        """repos: {"o/r": {number: Discussion node or None}}; replaces the served discussions."""
+        self.data["discussions"] = {r: {str(n): v for n, v in items.items()} for r, items in repos.items()}
         (self.home / "gh_data.json").write_text(json.dumps(self.data))
 
     def serve_adv(self, **advisories) -> None:
@@ -832,7 +863,7 @@ class LiveFileCompat(Harness):
         after = json.loads((self.state / "prs.json").read_text())
         self.assertEqual(after["prs"], fixture["prs"])
         self.assertEqual((after["self"], after["fetch"]), (fixture["self"], fixture["fetch"]))
-        self.assertEqual((after["issues"], after["advisories"]), ({}, {}))
+        self.assertEqual((after["issues"], after["discussions"], after["advisories"]), ({}, {}, {}))
         self.assertEqual(len(self.gh_calls()), 1)
         self.assertNotIn("p662", (self.home / "last_query").read_text())  # inactive: not fetched
         self.assertNotIn("api user", (self.home / "gh_calls").read_text())
@@ -843,6 +874,86 @@ class LiveFileCompat(Harness):
                                      failed=["build"], head=head), 676: pr(reviews=[("r7", "carol", "APPROVED")])}})
         self.check()
         self.assertEqual(self.sent(), ["prs: https://github.com/omercnet/paseo-plugins/pull/672 1 comment by dave"])
+
+
+class FleetWatchDiscussionsAndWatchDir(Harness):
+    def test_discussion_lifecycle_comments_replies_answered_closed_and_single_graphql_batch(self) -> None:
+        self.serve(**{"o/r": {1: pr()}})
+        self.serve_issues(**{"o/r": {2: issue()}})
+        self.serve_discussions(**{"o/r": {10: discussion(comments=[("c1", "me")])}})
+        self.add("o/r", 1, kind="prs")
+        self.add("o/r", 2, kind="issues")
+        self.add("o/r", 10, kind="discussions")
+        self.check()
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(len(self.gh_calls()), 1)  # PR + issue + discussion batched in one GraphQL call
+
+        # New top-level comment by alice + nested reply by bob + own reply by me (ignored) + marked answered.
+        self.serve_discussions(**{"o/r": {10: discussion(
+            answered=True,
+            comments=[("c1", "me", [("r1", "bob"), ("r2", "me")]), ("c2", "alice")],
+        )}})
+        self.check()
+        pings = self.sent()
+        self.assertEqual(len(pings), 1)
+        self.assertEqual(
+            pings[0],
+            "discussions: https://github.com/o/r/discussions/10 2 comments by bob, alice; marked answered",
+        )
+        self.assertNotIn(SECRET, pings[0])
+
+        # Closed as resolved pings once and goes inactive.
+        self.serve_discussions(**{"o/r": {10: discussion(
+            closed=True, reason="RESOLVED", answered=True,
+            comments=[("c1", "me", [("r1", "bob"), ("r2", "me")]), ("c2", "alice")],
+        )}})
+        self.check()
+        self.assertEqual(self.sent()[-1], "discussions: https://github.com/o/r/discussions/10 closed as resolved")
+        self.assertEqual(self.run_cli("ls", kind="discussions").stdout.strip(), "o/r#10 inactive baselined")
+
+    def test_add_missing_discussion_refused_and_wrapper_subcommand_works(self) -> None:
+        self.serve_discussions(**{"o/r": {10: discussion()}})
+        r_bad = self.run_cli("add", "o/r", "999", kind="discussions")
+        self.assertNotEqual(r_bad.returncode, 0)
+        self.assertIn("does not exist", r_bad.stderr)
+
+        env = dict(os.environ, HOME=str(self.home), FLEET_WATCH_GH=str(self.home / "gh"), FLEET_WATCH_TO="telegram:0:0")
+        base = ["bash", str(FLEET_WATCH), "discussions", "--state-dir", str(self.state)]
+        r_add = subprocess.run(base + ["add", "o/r", "10"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_add.returncode, 0, r_add.stderr)
+        r_ls = subprocess.run(base + ["ls"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_ls.stdout.strip(), "o/r#10 active new")
+
+    def test_watch_d_dropins_sync_and_reject_bad_or_symlinked_files(self) -> None:
+        wd = self.state / "watch.d"
+        wd.mkdir(parents=True)
+        # Valid single-object + list drop-ins covering discussions and issues.
+        (wd / "01-paseo-disc.json").write_text(json.dumps({"kind": "discussions", "repo": "o/r", "number": 10}))
+        (wd / "02-issues.json").write_text(json.dumps([{"kind": "issues", "repo": "o/r", "targets": [2]}]))
+        # Hidden temp file ignored silently.
+        (wd / ".tmp-draft.json").write_text("{not json")
+        # Malformed drop-in skipped with warning without breaking good drop-ins.
+        (wd / "99-bad.json").write_text("{broken json " + SECRET)
+        # Symlinked drop-in ignored (O_NOFOLLOW).
+        outside = self.home / "outside.json"
+        outside.write_text(json.dumps({"kind": "issues", "repo": "o/r", "number": 77}))
+        (wd / "50-sym.json").symlink_to(outside)
+
+        self.serve_issues(**{"o/r": {2: issue(), 77: issue()}})
+        self.serve_discussions(**{"o/r": {10: discussion()}})
+        r = self.check()
+        self.assertIn("watch.d/99-bad.json skipped", r.stderr)
+        self.assertNotIn(SECRET, r.stderr)
+        self.assertEqual(self.run_cli("ls", kind="discussions").stdout.strip(), "o/r#10 active baselined")
+        self.assertEqual(self.run_cli("ls", kind="issues").stdout.strip(), "o/r#2 active baselined")  # 77 via symlink NOT loaded
+
+        # Re-checking after closing discussion #10 does NOT re-activate it even though drop-in still exists.
+        self.serve_discussions(**{"o/r": {10: discussion(closed=True, reason="OUTDATED")}})
+        self.check()
+        self.assertEqual(self.sent(), ["discussions: https://github.com/o/r/discussions/10 closed as outdated"])
+        self.assertEqual(self.run_cli("ls", kind="discussions").stdout.strip(), "o/r#10 inactive baselined")
+        self.check()
+        self.assertEqual(self.run_cli("ls", kind="discussions").stdout.strip(), "o/r#10 inactive baselined")
 
 
 if __name__ == "__main__":
