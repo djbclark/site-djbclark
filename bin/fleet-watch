@@ -17,6 +17,7 @@
 #   fleet-watch advisories add|rm OWNER/REPO GHSA-xxxx-xxxx-xxxx  watch / unwatch a repository security advisory we reported
 #   fleet-watch prs|issues|discussions|advisories ls  list that kind;  fleet-watch prs check [--dry-run]  one check of all four kinds now (`check` runs it every run)
 #   Drop-in files in $STATE_DIR/watch.d/*.json are also synced into the watch list on check/ls.
+#   fleet-watch checks-d ls | run [--dry-run] [--show-output] [--timeout SECS] [--total-timeout SECS]  list or run caller-owned executable drop-in scripts in $STATE_DIR/checks.d/ (`check` runs them every scheduled pass; env: FLEET_WATCH_CHECKS_D_TIMEOUT, FLEET_WATCH_CHECKS_D_TOTAL_TIMEOUT, FLEET_WATCH_CHECKS_D_FAIL_AFTER)
 #   fleet-watch upstream [--profile cfengine|paseo] [--dry-run] [--once]  only the upstream watcher (see Upstream PR watcher)
 #   fleet-watch upstream [--profile P] --relay-to [<session> [<name>]] | --relay-test | --relay-off | --relay-status  who hears events
 #   fleet-watch install   write the launchd agent (every 5 min) and load it; a FLEET_WATCH_UPSTREAM set at install time (e.g. off) is baked into the job's environment
@@ -2409,6 +2410,7 @@ check() {
   for p in $UPSTREAM_PROFILES; do upr_profile "$p" && upstream_watch check; done
   "$PY3" "$REPO_ROOT/bin/fleet_watch_upstream_release.py" --scheduled || echo "upstream-release: check failed" >&2
   HERMES_BIN="$HERMES" HERMES_PING_TARGET="$HERMES_TO" "$PY3" "$REPO_ROOT/bin/fleet_watch_prs.py" --scheduled || echo "prs/issues/discussions/advisories: check failed" >&2
+  HERMES_BIN="$HERMES" HERMES_PING_TARGET="$HERMES_TO" FLEET_WATCH_STATE="$STATE_DIR" "$PY3" "$REPO_ROOT/bin/fleet_watch_checks_d.py" --scheduled || echo "checks.d: one or more drop-in checks failed" >&2
   # ade-subagent-stalls --notify moved to djbclark-ade com.djbclark.ade-agent-sweep (djbclark-ade#988; operator /steps 2026-11-25).
   [[ "$VPS_STATE" == off ]] || parts+=("vps=$VPS_STATE")
   [[ "$DANN_STATE" == off ]] || parts+=("dann=$DANN_STATE")
@@ -2473,6 +2475,7 @@ case "${1:-check}" in
   upstream-release) shift; exec "$PY3" "$REPO_ROOT/bin/fleet_watch_upstream_release.py" "$@" ;;
   prs) shift; HERMES_BIN="$HERMES" HERMES_PING_TARGET="$HERMES_TO" exec "$PY3" "$REPO_ROOT/bin/fleet_watch_prs.py" "$@" ;;
   issues|discussions|advisories) kind="$1"; shift; HERMES_BIN="$HERMES" HERMES_PING_TARGET="$HERMES_TO" exec "$PY3" "$REPO_ROOT/bin/fleet_watch_prs.py" --kind "$kind" "$@" ;;
+  checks-d) shift; HERMES_BIN="$HERMES" HERMES_PING_TARGET="$HERMES_TO" FLEET_WATCH_STATE="$STATE_DIR" exec "$PY3" "$REPO_ROOT/bin/fleet_watch_checks_d.py" "$@" ;;
   status)
     if [[ -f "$LAST" ]]; then cat "$LAST"; else echo "no check has run yet"; fi
     ;;
