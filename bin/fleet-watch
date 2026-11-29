@@ -1383,7 +1383,7 @@ upstream_watch() {
 # native Paseo notice (explicit safe steer, JSON receipt checked) to the owning seat: the
 # source-agent-id of the agent's last paseo-system user message, else FLEET_WATCH_PHANTOM_LEAD (default 7c58015b). The relay is
 # held back, never steered in: no relay to a seat that is itself phantom (the ping alone covers it), none to a seat that is no
-# longer a live Paseo agent (the lead gets it), and a working Claude seat (a send would steer it) is retried on later runs
+# longer a live Paseo agent (the lead gets it), and any working seat (a send would steer/interrupt its active turn) is retried on later runs
 # until it is idle. Each send is written ahead: the episode is saved as "sending" before the ping or relay runs, so a crash or
 # a timeout never replays it (an unknown outcome counts as sent); a known failure is retried up to 3 times.
 # `fleet-watch phantom [--dry-run]` runs just this check and prints one line per running agent with its signals;
@@ -1440,7 +1440,6 @@ OC_SERVICE = os.environ.get("FLEET_WATCH_PHANTOM_OC_SERVICE", str(home / ".local
 MAX_TRIES = 3
 REFUSAL = (b"reported running but no active run was cancelled", b"cancellation was not acknowledged")
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-STEERED = ("claude",)    # providers the phantom monitor holds back from while they work (fleet.PASEO_STEER_DEFAULT): a steer replaces the running turn
 SOURCE = re.compile(r'source-agent-id=\\?"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\?"')
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 BOOT_TOLERANCE_S = 5.0
@@ -2188,7 +2187,7 @@ def send_ping(text, limit):
 
 def send_relay(seat, text, limit):
     """Only sent/completed receipts count; keep the episode retry bookkeeping."""
-    cmd = [sys.executable, relay, seat, text, "--label", "fleet-watch-phantom"]
+    cmd = [sys.executable, relay, seat, text, "--label", "fleet-watch-phantom", "--idle-only"]
     bind = globals().get("_PASEO_BIND")
     bound_host = bind.get("host") if isinstance(bind, dict) else None
     if bound_host:
@@ -2200,6 +2199,8 @@ def send_relay(seat, text, limit):
     result = subprocess.run(cmd, **kwargs)
     if result.returncode == 5:
         return "pending"
+    if result.returncode == 6:
+        return "busy"
     return f"exit {result.returncode}: {clean(result.stderr or result.stdout, 120)}" if result.returncode else None
 
 
@@ -2216,9 +2217,10 @@ def relay_parts(agent_id, sid, name, provider, updated, signals):
 
 
 def choose_seat(agent_id, owner, holders, by_id, failed):
-    """(seat, action). action is send, wait (a working Claude seat: a send steers a running Claude target, which replaces its
-    turn, so retry on a later run) or skip (no safe seat). Never the stuck agent itself, never a seat that is itself phantom
-    (holders), never an owner that is no longer a live Paseo agent (archived or gone) or whose relay already failed: the lead then."""
+    """(seat, action). action is send, wait (any working seat: a send would steer or interrupt its running turn across
+    providers, so retry on a later run) or skip (no safe seat). Never the stuck agent itself, never a seat that is itself
+    phantom (holders), never an owner that is no longer a live Paseo agent (archived or gone) or whose relay already failed:
+    the lead then."""
     lead = next((i for i in by_id if i.startswith(LEAD)), LEAD)    # LEAD may be a short id; the listing and holders hold full ones
     for seat in ((owner, lead) if not failed else (lead,)):
         if not seat or seat == agent_id or seat in holders:
@@ -2226,7 +2228,7 @@ def choose_seat(agent_id, owner, holders, by_id, failed):
         known = by_id.get(seat)
         if seat != lead and known is None:
             continue
-        if known and known.get("status") == "running" and str(known.get("provider") or "").split("/")[0].lower() in STEERED:
+        if known and known.get("status") == "running":
             return seat, "wait"
         return seat, "send"
     return None, "skip"
@@ -2262,6 +2264,11 @@ def attempt(state, note, channel, send, label):
     if reason == "pending":
         log(f"{label}: {channel} accepted/unknown, held pending without resend; reconcile receipt/peer ack")
         return    # retain the persisted write-ahead sending state
+    if reason == "busy":
+        note[channel] = False
+        log(f"{label}: {channel} deferred, target became busy before send; next run")
+        persist(state)
+        return
     note[channel] = reason is None
     if reason:
         note[f"{channel}_fails"] = note.get(f"{channel}_fails", 0) + 1
@@ -2276,7 +2283,7 @@ def would(agent_id, sid, name, provider, updated, signals, ping_text, holders, b
     if action == "send":
         print(f"  would relay to {seat}: {text}")
     elif action == "wait":
-        print(f"  would hold the relay: owner {seat} is a working Claude agent (a relay would steer it); retried until it is idle")
+        print(f"  would hold the relay: seat {seat} is currently working (a relay would steer/interrupt it); retried until it is idle")
     else:
         print(f"  would skip the relay: no safe seat (owner {str(owner)[:8]}, lead {LEAD[:8]})")
 
@@ -2354,10 +2361,10 @@ def main():
                     acted = True
                     log(f"{label}: relay skipped: no safe seat (owner {str(owner)[:8]}, lead {LEAD[:8]}); the ping stands")
                 elif action == "wait":
-                    say(f"phantom: {label} relay to working Claude seat {seat[:8]} waits")
+                    say(f"phantom: {label} relay to working seat {seat[:8]} waits")
                     if not note.get("relay_waiting"):
                         note["relay_waiting"] = NOW
-                        log(f"{label}: relay waits for Claude seat {seat[:8]} to go idle")
+                        log(f"{label}: relay waits for working seat {seat[:8]} to go idle")
                 else:
                     note["seat"] = seat
                     attempt(state, note, "relay", lambda limit: send_relay(seat, relay_text, limit), label)
