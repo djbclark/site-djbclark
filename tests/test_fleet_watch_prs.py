@@ -955,6 +955,81 @@ class FleetWatchDiscussionsAndWatchDir(Harness):
         self.check()
         self.assertEqual(self.run_cli("ls", kind="discussions").stdout.strip(), "o/r#10 inactive baselined")
 
+    def test_busy_discussion_over_300_ids_never_realerts_on_identical_snapshots(self) -> None:
+        # 20 comments x 18 replies each = 380 unique IDs (> SEEN_CAP=300).
+        comments = [
+            (f"c{i}", "alice", [(f"r{i}_{j}", "bob") for j in range(18)])
+            for i in range(20)
+        ]
+        self.serve_discussions(**{"o/r": {20: discussion(comments=comments)}})
+        self.add("o/r", 20, kind="discussions")
+        self.check()
+        self.assertEqual(self.sent(), [])  # silent baseline
+        # Two identical snapshots must produce zero false alerts.
+        self.check()
+        self.check()
+        self.assertEqual(self.sent(), [])
+        # Adding one genuinely new reply alerts once for just that 1 reply.
+        comments_plus = list(comments)
+        comments_plus[0] = ("c0", "alice", comments[0][2] + [("r_new", "carol")])
+        self.serve_discussions(**{"o/r": {20: discussion(comments=comments_plus)}})
+        self.check()
+        self.assertEqual(self.sent(), ["discussions: https://github.com/o/r/discussions/20 1 comment by carol"])
+
+    def test_watch_d_atomic_validation_recursion_rm_guard_dry_run_and_hardening(self) -> None:
+        wd = self.state / "watch.d"
+        wd.mkdir(parents=True)
+        # 1. Mixed valid + invalid record in one file -> ENTIRE file rejected (neither enrolled).
+        (wd / "10-mixed.json").write_text(json.dumps([
+            {"kind": "issues", "repo": "o/r", "number": 30},
+            {"kind": "bogus", "repo": "o/r", "number": 31},
+        ]))
+        # 2. Deeply nested JSON triggering RecursionError -> skipped safely without aborting check.
+        (wd / "11-deep.json").write_text("[" * 5000 + "]" * 5000)
+        # 3. FIFO and oversized file (> 64 KiB) skipped safely.
+        os.mkfifo(wd / "12-fifo.json")
+        (wd / "13-big.json").write_text(json.dumps({"kind": "issues", "repo": "o/r", "number": 32, "pad": "x" * 70000}))
+        # 4. Valid drop-in still loads cleanly.
+        good_file = wd / "20-good.json"
+        good_file.write_text(json.dumps({"kind": "discussions", "repo": "o/r", "number": 40}))
+
+        self.serve_issues(**{"o/r": {30: issue(), 32: issue()}})
+        self.serve_discussions(**{"o/r": {40: discussion()}})
+
+        # --dry-run must NOT write fleet-watch.log even when malformed drop-ins warn on stderr.
+        r_dry = self.check("--dry-run")
+        self.assertIn("watch.d/10-mixed.json skipped", r_dry.stderr)
+        self.assertIn("watch.d/11-deep.json skipped: RecursionError", r_dry.stderr)
+        self.assertFalse((self.state / "fleet-watch.log").exists())
+
+        # Real check enrolls ONLY 20-good.json (not 30 from the half-bad 10-mixed.json).
+        self.check()
+        self.assertIn("nothing watched", self.run_cli("ls", kind="issues").stdout)
+        self.assertEqual(self.run_cli("ls", kind="discussions").stdout.strip(), "o/r#40 active baselined")
+
+        # `rm` refuses while watch.d/20-good.json still declares o/r#40.
+        r_rm_blocked = self.run_cli("rm", "o/r", "40", kind="discussions")
+        self.assertNotEqual(r_rm_blocked.returncode, 0)
+        self.assertIn("still declared in watch.d/20-good.json", r_rm_blocked.stderr)
+
+        # Removing the drop-in file alone keeps state intact; `rm` then succeeds cleanly.
+        good_file.unlink()
+        self.assertEqual(self.run_cli("ls", kind="discussions").stdout.strip(), "o/r#40 active baselined")
+        r_rm_ok = self.run_cli("rm", "o/r", "40", kind="discussions")
+        self.assertEqual(r_rm_ok.returncode, 0, r_rm_ok.stderr)
+        self.assertIn("nothing watched", self.run_cli("ls", kind="discussions").stdout)
+
+        # Symlinked watch.d directory is ignored completely (O_NOFOLLOW).
+        real_wd = self.home / "real-wd"
+        real_wd.mkdir()
+        (real_wd / "30-ext.json").write_text(json.dumps({"kind": "issues", "repo": "o/r", "number": 30}))
+        for child in list(wd.iterdir()):
+            child.unlink()
+        wd.rmdir()
+        wd.symlink_to(real_wd)
+        self.check()
+        self.assertIn("nothing watched", self.run_cli("ls", kind="issues").stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

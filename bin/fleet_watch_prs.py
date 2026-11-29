@@ -12,8 +12,10 @@ The watch list and per-item state are one JSON file, <state-dir>/prs.json (writt
 the `issues`, `discussions` and `advisories` keys are added on first use, so a file from before
 them loads as it is). Declarative drop-in files in <state-dir>/watch.d/*.json (each a dict or list
 of dicts: {"kind": "prs"|"issues"|"discussions"|"advisories", "repo": "OWNER/REPO", "targets": [...]})
-are synced into state on check/ls without clobbering existing baselines or closed entries. One
-GraphQL query per repo batches that repo's active PRs, issues and discussions together.
+are synced into state on check/ls without clobbering existing baselines or closed entries. Removing
+a drop-in file alone does not delete already-imported items from prs.json (remove or edit the drop-in
+first, then run `fleet-watch <kind> rm`; `rm` refuses to delete an item while a drop-in still declares
+it). One GraphQL query per repo batches that repo's active PRs, issues and discussions together.
 Events that ping, one ping per item per run:
   prs: <PR URL> <event; event>   a new issue comment, a new review, CI turning FAILURE/ERROR on
       the current head (once per head sha and failed check set), merged / closed without merge
@@ -145,28 +147,25 @@ class Watcher:
         data.setdefault('fetch', {})
         return data
 
-    def sync_watch_dir(self, state):
-        """Load declarative drop-in watch files from `<state-dir>/watch.d/*.json`.
+    def read_watch_dir(self, *, warn=True):
+        """Read and validate declarative drop-in files from `<state-dir>/watch.d/*.json`.
 
-        Opens `watch.d` and its files with `O_NOFOLLOW` + regular-file/size checks, ignores
-        hidden/temp `.*` files, skips malformed files with a content-free warning, and inserts
-        any new (kind, repo, target) entry without clobbering existing baselines or closed state.
-        Returns True if state changed.
+        Opens `watch.d` and each entry with `O_NOFOLLOW` + regular-file/size checks, ignores
+        hidden/temp `.*` files, validates an ENTIRE file atomically before accepting any of its
+        entries, catches `RecursionError`, and skips malformed files with a content-free warning
+        (never writing `fleet-watch.log` when `--dry-run`). Returns list of `(filename, kind, repo, target)`.
         """
         watch_dir = self.dir / 'watch.d'
         dir_fd = -1
-        changed = False
+        declared = []
         try:
             dir_fd = os.open(
                 str(watch_dir),
                 os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0),
             )
             if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
-                return False
+                return []
             entries = sorted(os.listdir(dir_fd))
-        except OSError:
-            return False
-        try:
             for name in entries:
                 if name.startswith('.') or not name.endswith('.json') or '/' in name or '\0' in name:
                     continue
@@ -187,6 +186,7 @@ class Watcher:
                         raise ValueError('exceeds size cap')
                     payload = json.loads(raw.decode('utf-8'))
                     records = payload if isinstance(payload, list) else [payload]
+                    file_items = []
                     for rec in records:
                         if not isinstance(rec, dict):
                             raise ValueError('record must be an object')
@@ -210,19 +210,32 @@ class Watcher:
                                 raise ValueError('bad target type')
                             str_targets.append(str(t))
                         for target in parse_targets(kind, repo, str_targets):
-                            key = item_key(repo, target)
-                            if key not in state[kind]:
-                                state[kind][key] = new_entry(kind, repo, target)
-                                changed = True
-                except (OSError, UnicodeDecodeError, ValueError, TypeError) as err:
-                    msg = 'watch.d/%s skipped: %s' % (clean(name), type(err).__name__)
-                    log_line(self.dir, msg)
-                    print('fleet-watch: %s' % msg, file=sys.stderr)
+                            file_items.append((name, kind, repo, target))
+                    declared.extend(file_items)
+                except (OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError) as err:
+                    if warn:
+                        msg = 'watch.d/%s skipped: %s' % (clean(name), type(err).__name__)
+                        if not self.dry:
+                            log_line(self.dir, msg)
+                        print('fleet-watch: %s' % msg, file=sys.stderr)
                 finally:
                     if fd >= 0:
                         os.close(fd)
+        except OSError:
+            return []
         finally:
-            os.close(dir_fd)
+            if dir_fd >= 0:
+                os.close(dir_fd)
+        return declared
+
+    def sync_watch_dir(self, state):
+        """Insert any newly declared `(kind, repo, target)` from `watch.d/*.json` into `state`."""
+        changed = False
+        for _name, kind, repo, target in self.read_watch_dir(warn=True):
+            key = item_key(repo, target)
+            if key not in state[kind]:
+                state[kind][key] = new_entry(kind, repo, target)
+                changed = True
         return changed
 
     def save(self, state):
@@ -505,9 +518,13 @@ class Watcher:
                          ('seen_reopens', delta.get('reopens'))):
             if ids is None:
                 continue
-            merged = list(entry.get(key, []))
-            merged += [i for i in ids if i not in merged]
-            entry[key] = merged[-SEEN_CAP:]
+            # Preserve EVERY ID from the current snapshot (discussions can hold up to 630 IDs:
+            # 30 comments x 21) plus bounded older IDs up to max(SEEN_CAP, len(current)).
+            current = list(dict.fromkeys(ids))
+            cur_set = set(current)
+            older = [i for i in entry.get(key, []) if i not in cur_set]
+            keep_old = max(SEEN_CAP - len(current), 0)
+            entry[key] = (older[-keep_old:] if keep_old else []) + current
         if delta.get('ci'):
             pinged = list(entry.get('ci_pinged', []))
             if delta['ci'] not in pinged:
@@ -753,6 +770,16 @@ def command_rm(watcher, kind, repo, targets):
     items = parse_targets(kind, repo, targets)
     label = LABEL[kind]
     with watcher.locked():
+        declared = {}
+        for fname, dk, drepo, dtarget in watcher.read_watch_dir(warn=False):
+            if dk == kind:
+                declared.setdefault(item_key(drepo, dtarget), []).append(fname)
+        blocked = [
+            '%s is still declared in watch.d/%s' % (item_key(repo, t), clean(declared[item_key(repo, t)][0]))
+            for t in items if item_key(repo, t) in declared
+        ]
+        if blocked:
+            raise ValueError('; '.join(blocked) + ' — remove or edit the watch.d file first, then run rm')
         state = watcher.load()
         for target in items:
             key = item_key(repo, target)
