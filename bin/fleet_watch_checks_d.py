@@ -156,13 +156,18 @@ def _open_dir_trusted_walk(
     final_allow_root: bool,
     allow_terminal_symlink: bool = False,
 ) -> tuple[int | None, Path | None, str | None]:
-    """Walk `path` from `/` using per-hop O_DIRECTORY|O_NOFOLLOW descriptors.
+    """Walk `path` from `/` using per-hop O_DIRECTORY|O_NOFOLLOW descriptors without lexical `..` collapse.
 
-    Validates every directory hop and every intermediate symlink target hop.
+    Preserves component order (never calling `os.path.abspath` which collapses `symlink/..` lexically)
+    so every directory hop and intermediate symlink target hop is validated in true filesystem order.
     Returns (dir_fd, canonical_path, error). Missing path returns (None, None, 'missing').
     """
     uid = os.geteuid()
-    abs_str = os.path.abspath(str(path))
+    raw_str = os.fspath(path)
+    if raw_str.startswith("/"):
+        joined = raw_str
+    else:
+        joined = os.getcwd().rstrip("/") + "/" + raw_str
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | os.O_CLOEXEC
 
     try:
@@ -171,7 +176,7 @@ def _open_dir_trusted_walk(
         return None, None, f"cannot open /: {exc.strerror}"
 
     stack: list[tuple[int, str]] = [(root_fd, "/")]
-    queue: list[str] = [p for p in abs_str.split("/") if p and p != "."]
+    queue: list[str] = [p for p in joined.split("/") if p and p != "."]
     hops_left = MAX_SYMLINK_HOPS
 
     def _close_stack() -> None:
@@ -332,25 +337,27 @@ def _resolve_and_verify_symlink_target(
     checks_dir: Path,
     checks_fd: int,
     name: str,
-) -> tuple[int | None, Path | None, os.stat_result | None, str | None]:
+) -> tuple[int | None, int | None, str | None, Path | None, os.stat_result | None, str | None]:
     """Descriptor-walk a caller-owned symlink in checks.d to its target file, verifying every hop.
 
-    Returns (target_fd, canonical_target_path, target_stat, error).
+    Returns (parent_fd, target_fd, leaf_name, canonical_target_path, target_stat, error).
+    Caller must close both parent_fd and target_fd when not None.
     """
     uid = os.geteuid()
     try:
         lst = os.lstat(name, dir_fd=checks_fd)
     except OSError as exc:
-        return None, None, None, f"lstat failed ({exc.strerror})"
+        return None, None, None, None, None, f"lstat failed ({exc.strerror})"
     if not stat.S_ISLNK(lst.st_mode):
-        return None, None, None, "expected symlink"
+        return None, None, None, None, None, "expected symlink"
     if lst.st_uid != uid:
-        return None, None, None, f"symlink untrusted owner uid={lst.st_uid}"
+        return None, None, None, None, None, f"symlink untrusted owner uid={lst.st_uid}"
 
     cur_dir = checks_dir
     cur_name = name
     hops_left = MAX_SYMLINK_HOPS
     parent_fd: int | None = None
+    keep_parent = False
 
     try:
         while True:
@@ -360,27 +367,32 @@ def _resolve_and_verify_symlink_target(
                 raw_target = os.readlink(cur_name, dir_fd=parent_fd)
             hops_left -= 1
             if hops_left < 0:
-                return None, None, None, "too many symlink hops"
+                return None, None, None, None, None, "too many symlink hops"
 
             if raw_target.startswith("/"):
-                candidate = Path(raw_target)
+                raw_str = raw_target
             else:
-                candidate = cur_dir / raw_target
-            leaf = candidate.name
+                raw_str = str(cur_dir).rstrip("/") + "/" + raw_target
+            # Split parent vs leaf without lexical `..` collapse.
+            stripped = raw_str.rstrip("/")
+            if "/" not in stripped:
+                return None, None, None, None, None, "symlink target has no parent"
+            parent_str, leaf = stripped.rsplit("/", 1)
+            parent_str = parent_str or "/"
             if not leaf or leaf in (".", ".."):
-                return None, None, None, "symlink target has no regular filename"
+                return None, None, None, None, None, "symlink target has no regular filename"
 
             if parent_fd is not None:
                 os.close(parent_fd)
                 parent_fd = None
 
             p_fd, canon_parent, p_err = _open_dir_trusted_walk(
-                candidate.parent,
+                Path(parent_str),
                 final_allow_root=True,
                 allow_terminal_symlink=True,
             )
             if p_err is not None or p_fd is None or canon_parent is None:
-                return None, None, None, p_err or "untrusted target parent"
+                return None, None, None, None, None, p_err or "untrusted target parent"
             parent_fd = p_fd
             cur_dir = canon_parent
             cur_name = leaf
@@ -388,23 +400,24 @@ def _resolve_and_verify_symlink_target(
             try:
                 leaf_lst = os.lstat(leaf, dir_fd=parent_fd)
             except OSError as exc:
-                return None, None, None, f"cannot lstat target ({exc.strerror})"
+                return None, None, None, None, None, f"cannot lstat target ({exc.strerror})"
 
             if stat.S_ISLNK(leaf_lst.st_mode):
                 if leaf_lst.st_uid not in (uid, 0):
-                    return None, None, None, f"untrusted chained symlink owner uid={leaf_lst.st_uid}"
+                    return None, None, None, None, None, f"untrusted chained symlink owner uid={leaf_lst.st_uid}"
                 continue
 
             tfd, tst, f_err = _open_verified_file_at(parent_fd, leaf)
             if f_err is not None or tfd is None or tst is None:
                 if tfd is not None:
                     os.close(tfd)
-                return None, None, None, f_err or "invalid target"
-            return tfd, canon_parent / leaf, tst, None
+                return None, None, None, None, None, f_err or "invalid target"
+            keep_parent = True
+            return parent_fd, tfd, leaf, canon_parent / leaf, tst, None
     except OSError as exc:
-        return None, None, None, f"symlink resolution failed ({exc.strerror})"
+        return None, None, None, None, None, f"symlink resolution failed ({exc.strerror})"
     finally:
-        if parent_fd is not None:
+        if parent_fd is not None and not keep_parent:
             os.close(parent_fd)
 
 
@@ -420,9 +433,11 @@ def _inspect_entry(checks_dir: Path, checks_fd: int, name: str) -> CheckEntry | 
         return CheckEntry(name=name, valid=False, reason=f"lstat failed ({exc.strerror})")
 
     if stat.S_ISLNK(lst.st_mode):
-        tfd, canon_target, _, err = _resolve_and_verify_symlink_target(checks_dir, checks_fd, name)
+        pfd, tfd, _, canon_target, _, err = _resolve_and_verify_symlink_target(checks_dir, checks_fd, name)
         if tfd is not None:
             os.close(tfd)
+        if pfd is not None:
+            os.close(pfd)
         if err is not None or canon_target is None:
             return CheckEntry(name=name, valid=False, is_symlink=True, reason=err or "invalid symlink")
         return CheckEntry(name=name, valid=True, resolved=str(canon_target), is_symlink=True)
@@ -662,7 +677,7 @@ def _pgrp_alive(pgid: int) -> bool:
 
 
 def _terminate_pgrp(proc: subprocess.Popen[bytes], *, hard_deadline: float | None = None) -> None:
-    """Terminate the entire process group, polling killpg(pgid, 0) until ESRCH or SIGKILLing survivors."""
+    """Terminate the entire process group, capping grace/reap waits inside hard_deadline while guaranteeing SIGKILL."""
     pgid = proc.pid
     try:
         os.killpg(pgid, signal.SIGTERM)
@@ -675,7 +690,8 @@ def _terminate_pgrp(proc: subprocess.Popen[bytes], *, hard_deadline: float | Non
     now = time.monotonic()
     grace_cap = TERM_GRACE_SECS
     if hard_deadline is not None:
-        grace_cap = min(grace_cap, max(0.2, (hard_deadline - now) * 0.65))
+        rem_total = max(0.0, hard_deadline - now)
+        grace_cap = min(grace_cap, rem_total * 0.6)
     grace_end = now + grace_cap
     while time.monotonic() < grace_end:
         if proc.poll() is None:
@@ -685,7 +701,7 @@ def _terminate_pgrp(proc: subprocess.Popen[bytes], *, hard_deadline: float | Non
                 pass
         if proc.poll() is not None and not _pgrp_alive(pgid):
             return
-        time.sleep(0.05)
+        time.sleep(0.02)
 
     try:
         os.killpg(pgid, signal.SIGKILL)
@@ -695,7 +711,11 @@ def _terminate_pgrp(proc: subprocess.Popen[bytes], *, hard_deadline: float | Non
         except OSError:
             pass
 
-    reap_end = time.monotonic() + KILL_REAP_SECS
+    now2 = time.monotonic()
+    reap_cap = KILL_REAP_SECS
+    if hard_deadline is not None:
+        reap_cap = min(reap_cap, max(0.05, hard_deadline - now2))
+    reap_end = now2 + reap_cap
     while time.monotonic() < reap_end:
         if proc.poll() is None:
             try:
@@ -704,7 +724,7 @@ def _terminate_pgrp(proc: subprocess.Popen[bytes], *, hard_deadline: float | Non
                 pass
         if proc.poll() is not None and not _pgrp_alive(pgid):
             return
-        time.sleep(0.05)
+        time.sleep(0.02)
 
 
 def _run_one_script(
@@ -716,17 +736,26 @@ def _run_one_script(
     pass_deadline: float,
     scheduled: bool,
 ) -> tuple[bool, str, str]:
-    """Execute one drop-in script anchored via checks_fd with live bounded pipes and full pgrp teardown."""
+    """Execute one drop-in script anchored via validated parent dir_fd with live bounded pipes and full pgrp teardown."""
     checks_dir = state_dir / "checks.d"
+    owned_parent_fd: int | None = None
     if entry.is_symlink:
-        tfd, canon_target, tst, v_err = _resolve_and_verify_symlink_target(checks_dir, checks_fd, entry.name)
+        pfd, tfd, leaf_name, canon_target, tst, v_err = _resolve_and_verify_symlink_target(
+            checks_dir, checks_fd, entry.name
+        )
+        owned_parent_fd = pfd
+        parent_fd = pfd
     else:
+        parent_fd = checks_fd
+        leaf_name = entry.name
         tfd, tst, v_err = _open_verified_file_at(checks_fd, entry.name)
         canon_target = checks_dir / entry.name
 
-    if v_err is not None or tfd is None or tst is None or canon_target is None:
+    if v_err is not None or tfd is None or tst is None or canon_target is None or parent_fd is None or not leaf_name:
         if tfd is not None:
             os.close(tfd)
+        if owned_parent_fd is not None:
+            os.close(owned_parent_fd)
         return False, "skipped", v_err or "invalid target"
 
     env = dict(os.environ)
@@ -736,13 +765,14 @@ def _run_one_script(
     env["FLEET_WATCH_SCHEDULED"] = "1" if scheduled else "0"
 
     try:
-        exec_path = str(canon_target)
-        # Re-verify pinned inode right before spawn.
-        lst = os.lstat(exec_path)
+        # Descriptor-relative inode check anchored to the validated parent dir_fd right before spawn.
+        lst = os.lstat(leaf_name, dir_fd=parent_fd)
         if lst.st_dev != tst.st_dev or lst.st_ino != tst.st_ino:
             return False, "skipped", "target changed before exec"
         if time.monotonic() >= exec_deadline:
             return False, "timeout", "budget exhausted before exec"
+        # Python stdlib on macOS lacks fexecve; non-writable validated ancestor chain + parent_fd check bind path.
+        exec_path = str(canon_target)
         proc = subprocess.Popen(
             [exec_path],
             stdin=subprocess.DEVNULL,
@@ -756,6 +786,8 @@ def _run_one_script(
         return False, "exec-error", _sanitize(str(exc), 120)
     finally:
         os.close(tfd)
+        if owned_parent_fd is not None:
+            os.close(owned_parent_fd)
 
     assert proc.stdout is not None and proc.stderr is not None
     out_fd = proc.stdout.fileno()
@@ -921,9 +953,9 @@ def cmd_run(
                     )
                     had_failure = True
                     break
-                # Reserve teardown headroom inside pass_deadline when total budget permits.
-                teardown_headroom = TEARDOWN_RESERVE_SECS if rem > (TEARDOWN_RESERVE_SECS + 0.5) else 0.0
-                exec_budget = min(script_timeout, max(0.2, rem - teardown_headroom))
+                # Always reserve proportional teardown headroom inside pass_deadline even on short passes.
+                teardown_headroom = min(TEARDOWN_RESERVE_SECS, rem * 0.4)
+                exec_budget = min(script_timeout, max(0.1, rem - teardown_headroom))
                 exec_deadline = now + exec_budget
                 ok, status_label, detail = _run_one_script(
                     e,
