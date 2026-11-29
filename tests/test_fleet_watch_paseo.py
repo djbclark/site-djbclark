@@ -856,7 +856,21 @@ class PendingSend(unittest.TestCase):
                 patch.object(sys, "argv", ["fleet_watch_paseo.py", AID, "notice", "--idle-only"]):
             self.assertEqual(SENDER.main(), 6)
         idle_info = {"Id": AID, "Archived": False, "PendingPermissions": [], "Status": "idle", "Provider": "pi"}
-        with patch.dict(os.environ, env), \
+        # Sourceless idle_only uses --behavior steer (Paseo rejects sourceless --behavior queue).
+        sourceless_env = dict(env, PASEO_AGENT_ID="")
+        with patch.dict(os.environ, sourceless_env, clear=False), \
                 patch.object(SENDER, "call", side_effect=[[{"id": AID, "shortId": "5e55a1"}], idle_info, {"status": "sent"}]) as call:
             self.assertEqual(SENDER.send(AID, "notice", idle_only=True), 0)
             self.assertEqual(call.call_count, 3)
+            send_argv = call.call_args_list[2].args[1:]
+            self.assertEqual(send_argv[send_argv.index("--behavior") + 1], "steer")
+        # Sourced idle_only (PASEO_AGENT_ID set) uses server-enforced --behavior queue so a
+        # turn starting between inspect and send queues rather than steering.
+        sourced_env = dict(env, PASEO_AGENT_ID="source-agent-id")
+        with patch.dict(os.environ, sourced_env, clear=False), \
+                patch.object(SENDER, "call", side_effect=[[{"id": AID, "shortId": "5e55a1"}], idle_info, {"status": "queued"}]) as call:
+            with self.assertRaises(SENDER.PendingDelivery):
+                SENDER.send(AID, "notice", idle_only=True)
+            self.assertEqual(call.call_count, 3)
+            send_argv = call.call_args_list[2].args[1:]
+            self.assertEqual(send_argv[send_argv.index("--behavior") + 1], "queue")

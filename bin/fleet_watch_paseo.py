@@ -589,7 +589,15 @@ def send(target, text, label="fleet-watch", receipt_file=None, host=None, idle_o
             send_args = ["send", aid]
             if bound_host is not None:
                 send_args.extend(["--host", bound_host])
-            send_args.extend(["--prompt-file", str(prompt), "--behavior", "steer", "--no-wait", "--json"])
+            # Under --idle-only, prefer server-enforced --behavior queue whenever a
+            # source agent id is present so a turn starting between inspect and send
+            # cannot be steered. Sourceless sends (e.g. launchd fleet-watch) cannot use
+            # --behavior queue because Paseo's send_agent_message_request rejects it
+            # (`activeTurnBehavior "queue" needs an agent sender`, session.ts:9338) and
+            # defaults omitted --behavior to interrupt; steer is the safest available
+            # sourceless option after the immediate pre-send inspect check above.
+            behavior = "queue" if (idle_only and source) else "steer"
+            send_args.extend(["--prompt-file", str(prompt), "--behavior", behavior, "--no-wait", "--json"])
             receipt = call(cli, *send_args, timeout=60)
         except (subprocess.TimeoutExpired, OSError, ValueError) as error:
             raise PendingDelivery(f"send outcome unknown: {error}") from error
