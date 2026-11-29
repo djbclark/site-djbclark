@@ -10,6 +10,8 @@ on:
       - "tests/test_bigteam_prune.py"
       - "tests/test_change_hermes_*.py"
       - "tests/test_local_lsp_entries.py"
+      - "tests/test_paseo_desktop_auth.py"
+      - "roles/paseo_desktop/**"
       - "claude/local-marketplace/plugins/local-lsp/**"
       - "skills/barnowl/**"
       - "skills/diskfree/**"
@@ -29,6 +31,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Run the moved tests
         run: |
-          python3 -m pip install --quiet pytest pyyaml
+          python3 -m pip install --quiet pytest pyyaml bcrypt
           PYTHONPATH=. python3 -m pytest -q tests/test_barnowl_skill.py tests/test_bigteam_prune.py \
-            tests/test_change_hermes_auto.py tests/test_change_hermes_lock.py tests/test_local_lsp_entries.py
+            tests/test_change_hermes_auto.py tests/test_change_hermes_lock.py tests/test_local_lsp_entries.py \
+            tests/test_paseo_desktop_auth.py

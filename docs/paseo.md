@@ -72,12 +72,18 @@ existing Tailscale HTTPS/WSS `tailscale serve --https=7263` front (`wss://bigmac
 once **both** controls are active:
 
 1. **Daemon password on `bigmac` (`roles/paseo_desktop`):**
-   - Generate a strong random password, store it in `sudo-secretspec` (plus its bcrypt cost-12 hash in
-     `PASEO_BIGMAC_DAEMON_PASSWORD_HASH`), and apply with:
-     `sudo-secretspec run --reason "configure bigmac Paseo daemon password" -- ansible-playbook playbooks/paseo_desktop.yml -e paseo_desktop_auth_enabled=true`
+   - Generate a token-safe random password within bcrypt's 72-byte UTF-8 limit (e.g. 32 random bytes base64url =
+     43 ASCII chars), store it in `sudo-secretspec` (`PASEO_BIGMAC_DAEMON_PASSWORD`) alongside its canonical
+     bcrypt cost-12 verifier (`$2b$12$...` in `PASEO_BIGMAC_DAEMON_PASSWORD_HASH`), and apply with plain:
+     `ansible-playbook playbooks/paseo_desktop.yml -e paseo_desktop_auth_enabled=true`
+     (do **not** wrap `ansible-playbook` in `sudo-secretspec run`, so broker credentials never enter Ansible
+     fact collection or unrelated child processes; the single `no_log: true` auth task fetches only
+     `PASEO_BIGMAC_DAEMON_PASSWORD_HASH` directly via `sudo-secretspec get`).
    - Restart the `bigmac` Paseo daemon for `daemon.auth.password` to take effect.
-   - Local CLI/MCP callers on `bigmac` continue authenticating automatically via `~/.paseo/local-credential`
-     (`0600`); existing remote interactive clients (`defeat`, phones, Windows PC) enter the daemon password once.
+   - Local CLI callers targeting `bigmac` continue authenticating automatically via `~/.paseo/local-credential`
+     (`0600`) when no explicit password is supplied; HTTP `/mcp/agents` uses its injected capability or the
+     daemon password (locality alone does not bypass it); existing remote interactive clients (`defeat`,
+     phones, Windows PC) enter the daemon password once.
 2. **Tailscale ACL admission in `site-private-djbclark/tailscale/` (never committed here):**
    - Prerequisite: `dann.dclark.us` must first be joined to the `greyhound-sidemirror.ts.net` tailnet (as of
      2026-11-28 it is not yet a tailnet peer).
