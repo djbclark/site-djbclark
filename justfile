@@ -147,7 +147,7 @@ ops-memory-sync:
     bin/deploy_ops_release.py memory-sync
 
 # Install/configure loopback LiteLLM (E1 + E4 keys + E5 multi-host).
-# Default limit mac (live). Other hosts: --limit mac-mini-intel|vps-primary|site_litellm
+# Default limit mac (live). Other hosts: --limit mac-mini-intel|vps-hub|site_litellm
 # Keys: human/API-KEYS-E4.md — never commit secrets.
 # sudo-secretspec run --reason "apply LiteLLM provider keys" -- just litellm-apply
 litellm_hosts := env_var_or_default("LITELLM_HOSTS", "mac")
@@ -248,7 +248,7 @@ watchdogd-status:
 
 
 # Paseo desktop on the Mac: daemon config (port 7263, web UI, no relay) and its tailnet serve.
-# The Linux hosts get Paseo from nixos/ (vps-primary) and the get repo; see docs/paseo.md.
+# The Linux hosts get Paseo from nixos/ (vps-hub) and the get repo; see docs/paseo.md.
 paseo-desktop-apply *args:
     ANSIBLE_CONFIG="${ANSIBLE_CONFIG:-$PWD/ansible.cfg}" ansible-playbook playbooks/paseo_desktop.yml {{ args }}
 

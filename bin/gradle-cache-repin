@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Re-pin vps-primary's Gradle remote cache image (FosterStack cache) to the latest release.
+"""Re-pin vps-hub's Gradle remote cache image (FosterStack cache) to the latest release.
 
 Commands:
   gradle-cache-repin resolve
       Latest GitHub release of fosterstack/cache -> its image's index digest on ghcr.io.
       Prints tag=, version=, digest= lines (GITHUB_OUTPUT format).
   gradle-cache-repin current
-      The pin in nixos/vps-primary/configuration.nix: prints version=, digest=.
+      The pin in nixos/vps-hub/gradle-cache.nix: prints version=, digest=.
   gradle-cache-repin apply VERSION DIGEST
-      Rewrite the pin (configuration.nix, registry/ports.yml, docs/gradle-remote-cache.md).
+      Rewrite the pin (gradle-cache.nix, registry/ports.yml, docs/gradle-remote-cache.md).
       Prints changed=true|false and old_version=, old_digest=.
 
 Stdlib only (runs on a bare GitHub runner and on the Mac). GH_TOKEN, when set, authenticates
@@ -26,7 +26,7 @@ from pathlib import Path
 UPSTREAM = "fosterstack/cache"
 IMAGE = f"ghcr.io/{UPSTREAM}"
 ROOT = Path(__file__).resolve().parent.parent
-CONFIG = ROOT / "nixos/vps-primary/configuration.nix"
+CONFIG = ROOT / "nixos/vps-hub/gradle-cache.nix"
 PORTS = ROOT / "registry/ports.yml"
 DOC = ROOT / "docs/gradle-remote-cache.md"
 
@@ -101,7 +101,6 @@ def apply(version, digest):
     if changed:
         replace_once(CONFIG, f"# {IMAGE}:{old_version}\n", f"# {IMAGE}:{version}\n")
         replace_once(CONFIG, f"{IMAGE}@{old_digest}", f"{IMAGE}@{digest}")
-        replace_once(CONFIG, f"index digest, v{old_version};", f"index digest, v{version};")
         replace_once(PORTS, f"FosterStack cache v{old_version} ", f"FosterStack cache v{version} ")
         replace_once(DOC, f"`{IMAGE}:{old_version}`", f"`{IMAGE}:{version}`")
     print(f"changed={str(changed).lower()}\nold_version={old_version}\nold_digest={old_digest}")

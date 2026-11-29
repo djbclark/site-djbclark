@@ -4,7 +4,6 @@
 # networking.firewall, so the bind address is what keeps it tailnet-only.
 # Credentials: /var/lib/gradle-cache.env (root 0600, FSCACHE_USERNAME/FSCACHE_PASSWORD), copied by hand from
 # vps-primary, never in git or the store. The unit refuses to start without them (auth off = open cache).
-# Clients (the Mac's Gradle init script) still point at vps-primary's 100.125.249.107:5071 until cut over.
 { pkgs, ... }:
 let
   tailnetIp = "100.82.208.87";
@@ -20,7 +19,7 @@ in
   virtualisation.oci-containers = {
     backend = "podman";
     containers.gradle-cache = {
-      # ghcr.io/fosterstack/cache:0.2.2 (same digest as vps-primary)
+      # ghcr.io/fosterstack/cache:0.2.2
       image = "ghcr.io/fosterstack/cache@sha256:f2b330cf27b3814405230cc001a771909ae5bbf3b1e223a90ee7a9ee5d0e53dd";
       user = "5071:5071";
       ports = [ "${tailnetIp}:5071:8080" ];

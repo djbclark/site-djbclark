@@ -1,24 +1,23 @@
-# Shared Gradle remote build cache (vps-primary)
+# Shared Gradle remote build cache (vps-hub)
 
-> **2026-11-09: moved to vps-hub.** The cache now runs on vps-hub (`nixos/vps-hub/gradle-cache.nix`), bound to
-> `100.82.208.87:5071`; the Mac init script defaults to `http://100.82.208.87:5071/cache/`. vps-primary below is history.
+> The shared cache moved to vps-hub on 2026-11-09.
 
 Set up 2026-10-13. Every Gradle build on the Mac reads from and writes to one cache node
-on `vps-primary`, over the tailnet only. If the node is unreachable the build uses the local
+on `vps-hub`, over the tailnet only. If the node is unreachable the build uses the local
 disk cache and carries on.
 
 ## Pieces
 
 1. **Node.** [FosterStack cache](https://github.com/fosterstack/cache) (MIT, one Go binary,
    distroless image) `ghcr.io/fosterstack/cache:0.2.2`, pinned by index digest, in rootful
-   Podman on vps-primary (`nixos/vps-primary/configuration.nix`: `virtualisation.oci-containers`,
+   Podman on vps-hub (`nixos/vps-hub/gradle-cache.nix`: `virtualisation.oci-containers`,
    container `gradle-cache`, unit `podman-gradle-cache.service`). Runs as uid/gid 5071
    (`gradle-cache`), read-only root filesystem, `--cap-drop=ALL`, `no-new-privileges`, 1 GiB
    memory limit. Data in `/var/lib/gradle-cache` (8 GiB cap, `FSCACHE_MAX_BYTES`,
    least-recently-used eviction; 256 MiB per entry). Replaced the Develocity Build Cache Node
    on 2026-10-15 (see "Node choice").
 2. **Reachability.** The published port is bound to the VPS's tailnet address only:
-   `100.125.249.107:5071`. **Do not rely on `networking.firewall` for this:** a published
+   `100.82.208.87:5071`. **Do not rely on `networking.firewall` for this:** a published
    Podman port is DNAT-ed and never reaches the NixOS INPUT rules, so a `tailscale0`
    firewall rule would restrict nothing (checked against the `oci-containers` option docs).
    The unit waits (up to 120 s) for the tailnet address before starting, so a reboot does
@@ -50,7 +49,7 @@ disk cache and carries on.
    the remote cache quietly and remembers the failure for 60 s in the daemon.
 4. Gets the password from `$GRADLE_REMOTE_CACHE_PASSWORD`, else
    `sudo-secretspec get GRADLE_BUILD_CACHE_PASSWORD` (5 s limit). No password: local only.
-5. Attaches `HttpBuildCache` (`http://100.125.249.107:5071/cache/`, push on, plain HTTP is
+5. Attaches `HttpBuildCache` (`http://100.82.208.87:5071/cache/`, push on, plain HTTP is
    deliberate because the transport is the tailnet) inside a try/catch. If the node fails
    mid-build, Gradle itself disables the remote cache for the rest of that build.
 
@@ -103,10 +102,10 @@ session, 2026-10-15), so hits are not split across two caches.
 
 ## Operations
 
-1. Status: `ssh vps-ts 'systemctl status podman-gradle-cache; podman logs gradle-cache | tail'`;
-   liveness `curl -s http://100.125.249.107:5071/healthz` (prints `ok`).
+1. Status: `ssh vps-hub 'systemctl status podman-gradle-cache; podman logs gradle-cache | tail'`;
+   liveness `curl -s http://100.82.208.87:5071/healthz` (prints `ok`).
    `fleet-watch vps` already alerts on a failed unit (`units-failed`).
-2. Restart: `ssh vps-ts systemctl restart podman-gradle-cache`.
+2. Restart: `ssh vps-hub systemctl restart podman-gradle-cache`.
 3. Clear the cache: stop the unit, delete the contents of `/var/lib/gradle-cache`, start.
 4. Set or rotate the password: `sudo-secretspec set GRADLE_BUILD_CACHE_PASSWORD --reason ...`
    over stdin, then write `/var/lib/gradle-cache.env` on the VPS (mode 0600, root) with the
@@ -120,8 +119,8 @@ session, 2026-10-15), so hits are not split across two caches.
    `gh attestation verify oci://ghcr.io/fosterstack/cache@<digest> --repo fosterstack/cache
    --signer-workflow fosterstack/cache/.github/workflows/stage-image.yml --source-ref
    refs/tags/v<ver>`, rewrites the pin (`configuration.nix`, `registry/ports.yml`, item 1
-   above), checks that vps-primary still evaluates with exactly that image, commits to
-   `master`, and fast-forwards `deploy-vps-primary` when nothing else under `nixos/` is
+   above), checks that vps-hub still evaluates with exactly that image, commits to
+   `master`, and fast-forwards `deploy-vps-hub` when nothing else under `nixos/` is
    waiting (the [nixos-in-git.md](nixos-in-git.md) rule); the host's 04:00 run pulls it.
    A promoted bump sends a Telegram message (route `gha.gradle-cache-repin`, Pings topic)
    with the release notes link: read them for anything touching auth, storage or network
@@ -131,7 +130,7 @@ session, 2026-10-15), so hits are not split across two caches.
    carries the latest digest. By hand, the same steps: `bin/gradle-cache-repin resolve`,
    the `gh attestation verify` above, `bin/gradle-cache-repin apply <ver> <digest>`,
    commit, then promote and apply as in [nixos-in-git.md](nixos-in-git.md)
-   (`git push origin master:deploy-vps-primary`, then `systemctl start nixos-upgrade` on the VPS).
+   (`git push origin master:deploy-vps-hub`, then `systemctl start nixos-upgrade` on the VPS).
 
 ## Pitfalls met
 

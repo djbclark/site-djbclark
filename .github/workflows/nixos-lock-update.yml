@@ -1,8 +1,8 @@
-# Weekly nixpkgs bump for the NixOS hosts in nixos/ (vps-primary).
+# Weekly nixpkgs bump for the NixOS hosts in nixos/ (vps-hub).
 #
-# The host builds exactly nixos/flake.lock from the deploy-vps-primary branch, so this job is
-# what moves nixpkgs forward: update the lock, BUILD the whole vps-primary system on the runner
-# (that build is the gate), commit the lock to master, and fast-forward deploy-vps-primary to it
+# The host builds exactly nixos/flake.lock from the deploy-vps-hub branch, so this job is
+# what moves nixpkgs forward: update the lock, BUILD the whole vps-hub system on the runner
+# (that build is the gate), commit the lock to master, and fast-forward deploy-vps-hub to it
 # when nothing else under nixos/ is waiting there (a pending config change is never promoted
 # for you). The host's own nightly run then picks it up.
 #
@@ -30,9 +30,9 @@ name: NixOS lock update
         default: false
       deploy_branch:
         description: >-
-          Promote to this branch instead of deploy-vps-primary (a test seam; leave the default)
+          Promote to this branch instead of deploy-vps-hub (a test seam; leave the default)
         type: string
-        default: deploy-vps-primary
+        default: deploy-vps-hub
 
 concurrency:
   group: nixos-lock-update
@@ -50,7 +50,7 @@ jobs:
       issues: write
     env:
       GH_TOKEN: ${{ github.token }}
-      DEPLOY_BRANCH: ${{ inputs.deploy_branch || 'deploy-vps-primary' }}
+      DEPLOY_BRANCH: ${{ inputs.deploy_branch || 'deploy-vps-hub' }}
     steps:
       - name: Check out master
         uses: actions/checkout@v7
@@ -90,12 +90,12 @@ jobs:
           echo "::error::simulate_failure was set; failing on purpose."
           exit 1
 
-      - name: Build vps-primary (the gate)
+      - name: Build vps-hub (the gate)
         if: steps.update.outputs.changed == 'true'
         run: |
           set -euo pipefail
           nix build --no-link --print-build-logs \
-            './nixos#nixosConfigurations.vps-primary.config.system.build.toplevel'
+            './nixos#nixosConfigurations.vps-hub.config.system.build.toplevel'
 
       - name: Commit the lock to master
         if: steps.update.outputs.changed == 'true'
@@ -107,7 +107,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add nixos/flake.lock
-          git commit -m "nixos: bump flake.lock, nixpkgs ${OLD} -> ${NEW} (vps-primary builds)"
+          git commit -m "nixos: bump flake.lock, nixpkgs ${OLD} -> ${NEW} (vps-hub builds)"
           for _ in 1 2 3; do
             git pull --rebase --quiet origin master
             if git push origin HEAD:master; then
@@ -118,7 +118,7 @@ jobs:
           echo "::error::could not push the lock commit to master after 3 attempts."
           exit 1
 
-      - name: Promote to deploy-vps-primary
+      - name: Promote to deploy-vps-hub
         id: promote
         run: |
           set -euo pipefail

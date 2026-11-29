@@ -1,4 +1,4 @@
-# Daily re-pin of vps-primary's Gradle remote cache image (FosterStack cache) to the latest
+# Daily re-pin of vps-hub's Gradle remote cache image (FosterStack cache) to the latest
 # upstream release.
 #
 # djbclark's ruling (2026-10-24): installed software is not held at a version; being current
@@ -6,8 +6,8 @@
 # checked), but this job moves the pin: resolve the latest GitHub release of fosterstack/cache
 # to its ghcr.io index digest (bin/gradle-cache-repin), verify its build provenance
 # (gh attestation verify, as in docs/gradle-remote-cache.md), rewrite the pin, check that
-# vps-primary still evaluates with the new image, commit to master, and fast-forward
-# deploy-vps-primary when nothing else under nixos/ is waiting there (the rule of
+# vps-hub still evaluates with the new image, commit to master, and fast-forward
+# deploy-vps-hub when nothing else under nixos/ is waiting there (the rule of
 # nixos-lock-update.yml: a pending config change is never promoted for you). The host's own
 # nightly run (04:00 UTC) then pulls the new image.
 #
@@ -36,9 +36,9 @@ name: Gradle cache re-pin
         default: false
       deploy_branch:
         description: >-
-          Promote to this branch instead of deploy-vps-primary (a test seam; leave the default)
+          Promote to this branch instead of deploy-vps-hub (a test seam; leave the default)
         type: string
-        default: deploy-vps-primary
+        default: deploy-vps-hub
 
 concurrency:
   group: gradle-cache-repin
@@ -56,8 +56,8 @@ jobs:
       issues: write
     env:
       GH_TOKEN: ${{ github.token }}
-      DEPLOY_BRANCH: ${{ inputs.deploy_branch || 'deploy-vps-primary' }}
-      CONFIG: nixos/vps-primary/configuration.nix
+      DEPLOY_BRANCH: ${{ inputs.deploy_branch || 'deploy-vps-hub' }}
+      CONFIG: nixos/vps-hub/gradle-cache.nix
     steps:
       - name: Check out master
         uses: actions/checkout@v7
@@ -113,13 +113,13 @@ jobs:
 
       # The image is pulled by podman at unit start, not built, so evaluation is the gate:
       # the whole system must still evaluate and carry exactly the new image reference.
-      - name: Evaluate vps-primary (the gate)
+      - name: Evaluate vps-hub (the gate)
         if: steps.apply.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
         env:
           DIGEST: ${{ steps.resolve.outputs.digest }}
         run: |
           set -euo pipefail
-          cfg='./nixos#nixosConfigurations.vps-primary.config'
+          cfg='./nixos#nixosConfigurations.vps-hub.config'
           image=$(nix eval --raw "${cfg}.virtualisation.oci-containers.containers.gradle-cache.image")
           if [ "$image" != "ghcr.io/fosterstack/cache@${DIGEST}" ]; then
             echo "::error::evaluated image is ${image}, expected ghcr.io/fosterstack/cache@${DIGEST}"
@@ -140,7 +140,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add "$CONFIG" registry/ports.yml docs/gradle-remote-cache.md
-          git commit -m "vps-primary: gradle cache image ${OLD} -> ${NEW} (${DIGEST:0:19}, provenance verified)"
+          git commit -m "vps-hub: gradle cache image ${OLD} -> ${NEW} (${DIGEST:0:19}, provenance verified)"
           for _ in 1 2 3; do
             git pull --rebase --quiet origin master
             if git push origin HEAD:master; then
@@ -152,7 +152,7 @@ jobs:
           echo "::error::could not push the pin commit to master after 3 attempts."
           exit 1
 
-      - name: Promote to deploy-vps-primary
+      - name: Promote to deploy-vps-hub
         id: promote
         env:
           DIGEST: ${{ steps.resolve.outputs.digest }}
@@ -202,7 +202,7 @@ jobs:
             kind=failed
             headline="Gradle cache re-pin FAILED"
             detail="The daily FosterStack cache re-pin did not finish (release lookup, provenance,"
-            detail="${detail} nix eval or push); vps-primary keeps its current image."
+            detail="${detail} nix eval or push); vps-hub keeps its current image."
             detail="${detail} Open the run log: ${run_url}"
           elif [ "$PROMOTE_STATE" = blocked ]; then
             kind=blocked
@@ -240,7 +240,7 @@ jobs:
             fi
             if [ "$PROMOTE_STATE" = promoted ]; then
               [ -z "$text" ] || text="${text}"$'\n\n'
-              text="${text}⬆️ Gradle cache on vps-primary: ${OLD} -> ${NEW}, promoted to ${DEPLOY_BRANCH};"
+              text="${text}⬆️ Gradle cache on vps-hub: ${OLD} -> ${NEW}, promoted to ${DEPLOY_BRANCH};"
               text="${text} the host pulls it at its next nightly run. Release notes: ${notes}"
             fi
           fi

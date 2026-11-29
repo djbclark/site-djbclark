@@ -14,8 +14,8 @@ ANDROID_TARGETS = {
     "100.124.55.39:5555": "hd8",
 }
 KNOWN_LINUX_HOSTS = {
-    "100.72.30.90": "p7a-kvm",
-    "vps-primary": "vps-primary",
+    "djbclark@100.72.30.90": "p7a-kvm",
+    "vps-hub": "vps-hub",
 }
 
 
@@ -119,7 +119,7 @@ def audit_remote_linux_hosts() -> None:
                     "ConnectTimeout=3",
                     "-o",
                     "BatchMode=yes",
-                    f"djbclark@{addr}",
+                    addr,
                     "hostname",
                 ],
                 capture_output=True,

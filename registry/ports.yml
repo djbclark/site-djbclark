@@ -302,22 +302,20 @@ hosts:
       - {port: 4000,  bind: "127.0.0.1", owner: site, service: litellm-proxy, status: planned,
          note: "E5: com.djbclark.litellm launchd; Homebrew /usr/local (Intel); loopback until auth story"}
 
-  # E5: first Linux VPS slot — systemd user unit, not launchd. Rename or add
-  # vps-* hosts in inventory + here when additional VPS identities exist.
-  vps-primary:
-    ports:
-      - {port: 4000,  bind: "127.0.0.1", owner: site, service: litellm-proxy, status: planned,
-         note: "E5: com.djbclark.litellm systemd --user; loopback until master key + Tailscale bind design"}
-      - {port: 5071,  bind: "100.125.249.107", owner: site, service: gradle-build-cache, status: active,
-         note: "2026-10-15: FosterStack cache v0.2.2 (ghcr.io/fosterstack/cache, digest-pinned; re-pinned daily to the latest release by .github/workflows/gradle-cache-repin.yml since 2026-10-24) in Podman (podman-gradle-cache.service, nixos/vps-primary/configuration.nix), replacing the Develocity Build Cache Node; container port 8080. Bound to the VPS tailnet address only, because a published Podman port bypasses networking.firewall. Basic auth, one read-write user mac, password sudo-secretspec GRADLE_BUILD_CACHE_PASSWORD (env file /var/lib/gradle-cache.env on the VPS). Data /var/lib/gradle-cache. See docs/gradle-remote-cache.md."}
-      - {port: 26369, bind: "public-iface", owner: site, service: google-proxy, status: active,
-         note: "2026-10-16/22: tinyproxy-google (nixos/modules/google-proxy.nix) port 26369, CONNECT :443 to SearXNG engine allowlist (Google CSE + Bing/Yahoo/DDG/Wiki/shortcuts). Firewall: Hyades egress 18.4.60.84 only. Peer: pastebin.xvm:26370. See docs/google-proxy-vps-primary.md and firecrawl-hyades docs/searxng-egress.md."}
-      - {port: 7263,  bind: "127.0.0.1", owner: site, service: paseo, status: active,
-         tailscale_serve_port: 7263,
-         note: "2026-10-18: Paseo daemon + web UI as user djbclark (services.paseo from forgejo.mit.edu/djbclark/paseo-nix, nixos/vps-primary/configuration.nix), using the agent logins in djbclark's home (/home/djbclark, a Hetzner Volume) and an agents.slice memory cap. UNAUTHENTICATED and permits command execution: tailnet-only, never funnel. See docs/paseo.md."}
-
   vps-hub:
     ports:
+      - {port: 4000, bind: "127.0.0.1", owner: site, service: litellm-proxy, status: planned,
+         note: "E5 LiteLLM systemd user service, loopback until authentication is configured."}
+      - {port: 5071, bind: "100.82.208.87", owner: site, service: gradle-build-cache, status: active,
+         note: "FosterStack cache v0.2.2 in Podman (podman-gradle-cache.service, nixos/vps-hub/gradle-cache.nix). Tailnet only by address binding. Data in /var/lib/gradle-cache. See docs/gradle-remote-cache.md."}
+      - {port: 26369, bind: "public-iface", owner: site, service: google-proxy, status: active,
+         note: "Hyades SearXNG CONNECT proxy. Ingress restricted to the Hyades egress IP. Peer is pastebin.xvm.mit.edu:26370."}
+      - {port: 7263, bind: "127.0.0.1", owner: site, service: paseo, status: active,
+         tailscale_serve_port: 7263,
+         note: "Paseo permits command execution. Tailnet only via Tailscale Serve. See docs/paseo.md."}
+      - {port: 8642, bind: "127.0.0.1", owner: site, service: briefs-web, status: active,
+         tailscale_serve_port: 443,
+         note: "Briefs dashboard on tailnet HTTPS. See nixos/vps-hub/briefs.nix."}
       - {port: 4222, bind: "100.82.208.87", owner: site, service: ade-nats, status: planned,
          note: "ADE issue 779 coordination broker; authenticated JetStream over Tailscale only. Disabled until reviewed activation; data /var/lib/nats."}
       - {port: 8222, bind: "127.0.0.1", owner: site, service: ade-nats-monitor, status: planned,
