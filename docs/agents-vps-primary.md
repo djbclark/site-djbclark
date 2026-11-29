@@ -1,4 +1,8 @@
-# Agents on vps-primary
+# Agents on vps-primary (deprecated)
+
+As of 2026-11-29, use [vps-hub](paseo.md#hosts) for VPS agent workloads and
+new NATS coordination work. The old host's Paseo service is stopped. The
+instructions and login records below describe its historical setup.
 
 The coding agents on vps-primary run under Paseo ([paseo.md](paseo.md)) as the unix user `djbclark`. Their logins and
 installs live in that user's home, `/home/djbclark`; none is in git, the Nix store or this repo. Paseo has no daemon

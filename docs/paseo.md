@@ -22,8 +22,11 @@ more, each in its own worktree) and desktop, web, Android/iOS and CLI clients co
 | Host | Daemon | Runs as | URL (tailnet only) | Config |
 | --- | --- | --- | --- | --- |
 | bigmac | Paseo.app (`brew install --cask paseo`) starts and owns it; LaunchAgent `com.djbclark.paseo-desktop` opens the app hidden at login and `keepRunningAfterQuit` keeps the daemon up after quitting (djbclark, 2026-10-18) | djbclark | https://bigmac.greyhound-sidemirror.ts.net:7263 and (alias, same daemon) https://bigmac.greyhound-sidemirror.ts.net:3333 | `roles/paseo_desktop` (`just paseo-desktop-apply`; `just paseo-desktop-check` first): `~/.paseo/config.json` keys, one serve per `paseo_desktop_serve_ports` entry (7263, 3333) and the LaunchAgent |
-| vps-hub | `services.paseo` (systemd `paseo.service`) | djbclark, using the agent logins in `/home/djbclark` ([agents-vps-primary.md](agents-vps-primary.md)); state `/home/djbclark/.paseo` | https://vps-hub.greyhound-sidemirror.ts.net:7263 | `nixos/vps-hub/configuration.nix`; Paseo and its agents run in `agents.slice` (MemoryMax 3G) |
+| vps-hub | `services.paseo` (systemd `paseo.service`) | djbclark, with host-local logins in `/home/djbclark` and state in `/home/djbclark/.paseo` | https://vps-hub.greyhound-sidemirror.ts.net:7263 | `nixos/vps-hub/configuration.nix`; Paseo and its agents run in `agents.slice` (MemoryMax 3G) |
 | get.sipb.cloud | `services.paseo` in the image (`hostName = "get"`: clients would show the container ID) | djbclark; state `~/.paseo` on `/persist` | https://get.greyhound-sidemirror.ts.net:7263 | `~/src/get` `nixos/paseo.nix`; the TSI port shim is preloaded; get's Tailscale shields are down for this (get `docs/runbook.md` 8.4) |
+
+**vps-primary is deprecated** (2026-11-29). Use vps-hub for VPS agent work and new
+NATS coordination. Keep the [old host runbook](agents-vps-primary.md) for historical reference.
 
 Clients: the Mac app adds the other two as hosts (Settings, Add host, Direct connection, `<name>.greyhound-sidemirror.ts.net`,
 port 7263, SSL on); the Android app on the stayturgid phones the same way over Tailscale; any tailnet browser
