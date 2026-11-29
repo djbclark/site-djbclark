@@ -64,6 +64,33 @@ sudo-secretspec run --reason "roll back Tailscale policy" -- sh -c 'T=$(printf "
 
 Swap the last path segment `/acl` for `/acl/validate` to check a file without applying it.
 
+## D1.9a Amendment — `dann.dclark.us` wake route & daemon password (operator ruling 2026-11-28)
+
+Per `djbclark-ade` `docs/paseo-only-rearchitecture.md` **D1.9a** (merged in `djbclark/djbclark-ade#1048`),
+`bigmac`'s Paseo daemon may accept redundant `VPS -> bigmac` wakes from `dann.dclark.us` (keeper) over its
+existing Tailscale HTTPS/WSS `tailscale serve --https=7263` front (`wss://bigmac.greyhound-sidemirror.ts.net:7263`)
+once **both** controls are active:
+
+1. **Daemon password on `bigmac` (`roles/paseo_desktop`):**
+   - Generate a strong random password, store it in `sudo-secretspec` (plus its bcrypt cost-12 hash in
+     `PASEO_BIGMAC_DAEMON_PASSWORD_HASH`), and apply with:
+     `sudo-secretspec run --reason "configure bigmac Paseo daemon password" -- ansible-playbook playbooks/paseo_desktop.yml -e paseo_desktop_auth_enabled=true`
+   - Restart the `bigmac` Paseo daemon for `daemon.auth.password` to take effect.
+   - Local CLI/MCP callers on `bigmac` continue authenticating automatically via `~/.paseo/local-credential`
+     (`0600`); existing remote interactive clients (`defeat`, phones, Windows PC) enter the daemon password once.
+2. **Tailscale ACL admission in `site-private-djbclark/tailscale/` (never committed here):**
+   - Prerequisite: `dann.dclark.us` must first be joined to the `greyhound-sidemirror.ts.net` tailnet (as of
+     2026-11-28 it is not yet a tailnet peer).
+   - Copy the latest policy in `site-private-djbclark/tailscale/`, add `dann`'s Tailscale IPv4 and IPv6
+     addresses to `hosts` and `ipset:paseo-mac-clients`, and add a `tests` entry asserting `dann` accepts
+     `mac:7263` while `vps-primary` STILL denies `mac:7263` and `mac:3333`.
+   - Validate via `/acl/validate` first, then apply `/acl` (saving before/after policies and ETags in
+     `site-private-djbclark/tailscale/`).
+3. **Required 3-part verification gate before enabling unattended keeper wakes:**
+   1. From `dann.dclark.us` **with** the daemon password: `paseo --host wss://bigmac.greyhound-sidemirror.ts.net:7263 ls --json` succeeds with strict TLS certificate + hostname verification.
+   2. From `dann.dclark.us` **without** the daemon password (or with an invalid password): Paseo RPC returns HTTP 401 / auth refusal.
+   3. From `vps-primary` (transport/connection-only probe, holding no Mac credential and issuing no Paseo RPC): TCP connection to `bigmac:7263` and `bigmac:3333` is denied at the Tailscale ACL layer.
+
 ## Skills
 
 Paseo's six agent skills are vendored in djbclark-ade (`skills/paseo*`, `skills/paseo/UPSTREAM.md`) and linked

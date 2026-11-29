@@ -15,8 +15,15 @@ paseo_desktop_serve_port: 7263
 # same backend, 7263 stays so no client breaks. Both are tailnet-only and limited by a Tailscale grant
 # (docs/paseo.md). Override with a list; the first entry defaults to paseo_desktop_serve_port.
 paseo_desktop_serve_ports: "{{ [paseo_desktop_serve_port | int, 3333] | unique }}"
-# Daemon config keys (`paseo daemon config set PATH VALUE`; values are JSON). No password and no relay:
-# the tailnet is the boundary (djbclark, 2026-10-18).
+# Daemon config keys (`paseo daemon config set PATH VALUE`; values are JSON). Relay stays off.
+# Opt-in daemon password protection (D1.9a, djbclark 2026-11-28): when paseo_desktop_auth_enabled is true,
+# the role writes a bcrypt (cost >= 12) hash from env var paseo_desktop_password_hash_env (supplied via
+# sudo-secretspec, never committed or passed on argv) into ~/.paseo/config.json `daemon.auth.password`.
+# Local CLI/MCP callers keep authenticating via ~/.paseo/local-credential; remote clients authenticate with
+# the daemon password over tailscale serve WSS.
+paseo_desktop_config_path: "{{ ansible_facts.user_dir }}/.paseo/config.json"
+paseo_desktop_auth_enabled: false
+paseo_desktop_password_hash_env: PASEO_BIGMAC_DAEMON_PASSWORD_HASH
 paseo_desktop_config:
   daemon.listen: '"127.0.0.1:{{ paseo_desktop_port }}"'
   daemon.hostnames: '["{{ paseo_desktop_tailnet_hostname }}"]'

@@ -31,6 +31,66 @@
       {{ ns.v | to_json }}
   when: (_have | from_json) != (item.value | from_json)
 
+- name: Configure Paseo daemon auth password hash from environment (D1.9a, opt-in)
+  # Reads a pre-computed bcrypt hash (cost >= 12) from the named environment variable (supplied via
+  # `sudo-secretspec run -- ...`, never passed in argv or logged) and writes `daemon.auth.password`
+  # into ~/.paseo/config.json atomically with mode 0600. A daemon restart applies the change.
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -I
+      - -c
+      - |
+        import json, os, re, stat, sys, tempfile
+        cfg_path, env_name = sys.argv[1], sys.argv[2]
+        h = (os.environ.get(env_name) or "").strip()
+        if not re.fullmatch(r"\$2[aby]\$(?:1[2-9]|[23][0-9])\$[./A-Za-z0-9]{53}", h):
+            sys.stderr.write(f"invalid or missing bcrypt (cost>=12) hash in env {env_name}\n")
+            sys.exit(2)
+        os.makedirs(os.path.dirname(cfg_path), mode=0o700, exist_ok=True)
+        doc = json.load(open(cfg_path, encoding="utf-8")) if os.path.exists(cfg_path) else {}
+        if not isinstance(doc, dict):
+            sys.stderr.write("config.json is not a JSON object\n")
+            sys.exit(2)
+        daemon = doc.setdefault("daemon", {})
+        if not isinstance(daemon, dict):
+            sys.stderr.write("config.json daemon field is not an object\n")
+            sys.exit(2)
+        auth = daemon.setdefault("auth", {})
+        if not isinstance(auth, dict):
+            sys.stderr.write("config.json daemon.auth field is not an object\n")
+            sys.exit(2)
+        if auth.get("password") == h:
+            sys.exit(0)
+        auth["password"] = h
+        fd, tmp = tempfile.mkstemp(prefix=".paseo-config.", suffix=".tmp", dir=os.path.dirname(cfg_path))
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                fd = -1
+                json.dump(doc, f, indent=2)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, cfg_path)
+            print("changed")
+        except OSError:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+      - "{{ paseo_desktop_config_path }}"
+      - "{{ paseo_desktop_password_hash_env }}"
+  register: _paseo_desktop_auth
+  changed_when: "'changed' in _paseo_desktop_auth.stdout"
+  no_log: true
+  when:
+    - paseo_desktop_auth_enabled | bool
+    - not ansible_check_mode
+
 - name: Check current tailscale serve configuration
   ansible.builtin.command:
     argv: [tailscale, serve, status, --json]
