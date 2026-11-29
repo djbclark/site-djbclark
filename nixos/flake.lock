@@ -156,11 +156,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795290847,
-        "narHash": "sha256-SDyxeP8yYRfXfQrH9y4yCQEEmssCj/R20WwZCBv75ZA=",
+        "lastModified": 1795005184,
+        "narHash": "sha256-mDJNaAoPHTVER+4JHOlV8wh2MgUy8cfMHM4PjCstgsw=",
         "owner": "frdminc",
         "repo": "sudo-secretspec",
-        "rev": "52b9196119ad78ee8af9b74297ce28a079d22d22",
+        "rev": "3e642e87bd7d5bc0f834352661f8d4ab5539dff0",
         "type": "github"
       },
       "original": {
