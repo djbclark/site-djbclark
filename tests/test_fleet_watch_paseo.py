@@ -1,4 +1,5 @@
 """Receipt, transport, target-binding, credential-home, and safety contracts for fleet-watch's native Paseo sender."""
+import datetime
 import importlib.util
 import json
 import os
@@ -209,7 +210,7 @@ class DaemonTransportSend(unittest.TestCase):
         with tempfile.TemporaryDirectory() as paseo_home:
             Path(paseo_home, "config.json").write_text(json.dumps({"daemon": {"listen": "127.0.0.1:7263"}}), encoding="utf-8")
             Path(paseo_home, "paseo.pid").write_text(
-                json.dumps({"pid": os.getpid(), "listen": "127.0.0.1:9123", "startedAt": "2026-11-24T00:00:00Z"}),
+                json.dumps({"pid": os.getpid(), "listen": "127.0.0.1:9123", "startedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}),
                 encoding="utf-8",
             )
             token = "A" * 43
@@ -828,3 +829,34 @@ class PendingSend(unittest.TestCase):
                 namespace["attempt"]({}, note, "relay", lambda limit: namespace["send_relay"](AID, "notice", limit), "test")
                 self.assertEqual(note["relay"], "sending")
                 self.assertNotIn("relay_fails", note)
+
+    def test_idle_only_defers_running_target_without_steering_or_receipt(self):
+        env = dict(CLEAN_TRANSPORT_ENV, ADE_PASEO_TRANSPORT="cli")
+        for provider in ("claude", "pi", "pi/opencode-go", "codex"):
+            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as directory:
+                receipt = Path(directory) / "receipt.json"
+                info = {
+                    "Id": AID,
+                    "Archived": False,
+                    "PendingPermissions": [],
+                    "Status": "running",
+                    "Provider": provider,
+                    "Capabilities": {"steerActiveTurn": True},
+                }
+                replies = [[{"id": AID, "shortId": "5e55a1"}], info]
+                with patch.dict(os.environ, env), patch.object(SENDER, "call", side_effect=replies) as call:
+                    with self.assertRaises(SENDER.TargetBusy):
+                        SENDER.send(AID, "notice", receipt_file=str(receipt), idle_only=True)
+                    self.assertEqual(call.call_count, 2)
+                self.assertFalse(receipt.exists())
+
+        # CLI main() exits 6 on TargetBusy, and idle_only=True still sends when idle.
+        with patch.dict(os.environ, env), \
+                patch.object(SENDER, "send", side_effect=SENDER.TargetBusy("running")), \
+                patch.object(sys, "argv", ["fleet_watch_paseo.py", AID, "notice", "--idle-only"]):
+            self.assertEqual(SENDER.main(), 6)
+        idle_info = {"Id": AID, "Archived": False, "PendingPermissions": [], "Status": "idle", "Provider": "pi"}
+        with patch.dict(os.environ, env), \
+                patch.object(SENDER, "call", side_effect=[[{"id": AID, "shortId": "5e55a1"}], idle_info, {"status": "sent"}]) as call:
+            self.assertEqual(SENDER.send(AID, "notice", idle_only=True), 0)
+            self.assertEqual(call.call_count, 3)

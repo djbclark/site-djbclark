@@ -105,7 +105,6 @@ def _load_phantom_namespace(
         "MAX_TRIES": 3,
         "REFUSAL": (b"reported running but no active run was cancelled", b"cancellation was not acknowledged"),
         "UUID": re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"),
-        "STEERED": ("claude",),
         "SOURCE": re.compile(r'source-agent-id=\\?"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\?"'),
         "LOOPBACK_HOSTS": frozenset({"127.0.0.1", "localhost", "::1"}),
         "BOOT_TOLERANCE_S": 5.0,
@@ -1074,6 +1073,48 @@ class PhantomWatchUnixEndToEnd(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertEqual(daemon.mcp_calls, 1)
         self.assertIn("phantom: 11111111 no verdict: paseo daemon inspect failed:", proc.stdout)
+
+    def test_choose_seat_holds_back_any_running_provider_and_busy_defers_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = _load_phantom_namespace(tmp, tmp, mode="manual", now=1_800_000_000.0)
+            lead_id = "7c58015b-0000-0000-0000-000000000000"
+            for provider in ("claude", "pi", "pi/opencode-go", "codex", "antigravity", "cursor", "unknown", ""):
+                with self.subTest(provider=provider):
+                    by_id = {
+                        AID_RUN_1: {"id": AID_RUN_1, "status": "running", "provider": "codex"},
+                        AID_IDLE: {"id": AID_IDLE, "status": "running", "provider": provider},
+                        lead_id: {"id": lead_id, "status": "idle", "provider": "claude"},
+                    }
+                    self.assertEqual(ns["choose_seat"](AID_RUN_1, AID_IDLE, {AID_RUN_1}, by_id, 0), (AID_IDLE, "wait"))
+
+            # Working fallback lead (non-Claude) is also held back.
+            by_id_lead_busy = {
+                AID_RUN_1: {"id": AID_RUN_1, "status": "running", "provider": "codex"},
+                lead_id: {"id": lead_id, "status": "running", "provider": "pi/opencode-go"},
+            }
+            self.assertEqual(ns["choose_seat"](AID_RUN_1, None, {AID_RUN_1}, by_id_lead_busy, 0), (lead_id, "wait"))
+
+            # Idle pi seat receives send.
+            by_id_idle = {
+                AID_RUN_1: {"id": AID_RUN_1, "status": "running", "provider": "codex"},
+                AID_IDLE: {"id": AID_IDLE, "status": "idle", "provider": "pi/opencode-go"},
+            }
+            self.assertEqual(ns["choose_seat"](AID_RUN_1, AID_IDLE, {AID_RUN_1}, by_id_idle, 0), (AID_IDLE, "send"))
+
+            # send_relay passes --idle-only and maps exit 6 to "busy"; attempt defers without burning relay_fails.
+            seen_argv = []
+
+            def fake_busy(argv, **kwargs):
+                seen_argv.append(argv)
+                return subprocess.CompletedProcess(argv, 6, "", "busy")
+
+            note = {"relay": False}
+            state = {"candidates": {}, "notified": {"k": note}}
+            with patch.object(subprocess, "run", side_effect=fake_busy):
+                ns["attempt"](state, note, "relay", lambda limit: ns["send_relay"](AID_IDLE, "notice", limit), "11111111")
+            self.assertIn("--idle-only", seen_argv[0])
+            self.assertIs(note["relay"], False)
+            self.assertNotIn("relay_fails", note)
 
 
 if __name__ == "__main__":

@@ -36,6 +36,10 @@ class PendingDelivery(ValueError):
     """Send was accepted or its outcome is unknown; never automatically resend."""
 
 
+class TargetBusy(ValueError):
+    """Target seat is currently running and --idle-only was requested; nothing sent."""
+
+
 class _PaseoClientLoadError(ValueError):
     """Installed ade_paseo_client.py failed to load/initialize."""
 
@@ -538,7 +542,7 @@ def _resolve_and_inspect(target, cli, *, expected_host=None):
     return aid, info, (expected[1] if expected is not None else None)
 
 
-def send(target, text, label="fleet-watch", receipt_file=None, host=None):
+def send(target, text, label="fleet-watch", receipt_file=None, host=None, idle_only=False):
     """Return zero only for a successful CLI call with a sent/completed receipt.
 
     Keep agent identity when called manually: queued agent sends require a peer
@@ -564,6 +568,8 @@ def send(target, text, label="fleet-watch", receipt_file=None, host=None):
             or info.get("Status") not in {"idle", "running", "closed"}):
         raise ValueError("target is unavailable, archived, or awaiting permission/question")
     if info["Status"] == "running":
+        if idle_only:
+            raise TargetBusy("target is currently running (--idle-only); deferring without steering")
         caps = info.get("Capabilities")
         steer = [v for k, v in caps.items() if "steer" in str(k).lower()] if isinstance(caps, dict) else []
         provider = str(info.get("Provider") or "").split("/")[0]
@@ -611,12 +617,16 @@ def main():
     parser.add_argument("--label", default="fleet-watch", choices=("fleet-watch", "fleet-watch-phantom"))
     parser.add_argument("--receipt-file", help="per-event write-ahead record; pending outcomes require manual reconciliation")
     parser.add_argument("--host", help="optional expected local daemon endpoint (fail closed if live endpoint differs)")
+    parser.add_argument("--idle-only", action="store_true", help="defer (exit 6, nothing sent) if the inspected target is running")
     args = parser.parse_args()
     try:
-        return send(args.target, args.text, args.label, args.receipt_file, host=args.host)
+        return send(args.target, args.text, args.label, args.receipt_file, host=args.host, idle_only=args.idle_only)
     except PendingDelivery as error:
         print(f"fleet-watch Paseo send pending: {error}", file=sys.stderr)
         return 5
+    except TargetBusy as error:
+        print(f"fleet-watch Paseo send busy: {error}", file=sys.stderr)
+        return 6
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"fleet-watch Paseo send: {error}", file=sys.stderr)
         return 1
