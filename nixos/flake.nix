@@ -34,7 +34,7 @@
   # site-dann. `sudo-main` is the shipping branch (release v0.21.1-sudo.3); the weekly
   # nixos-lock-update workflow moves it and builds the result before promoting.
   inputs.sudo-secretspec = {
-    url = "github:frdminc/sudo-secretspec/sudo-main";
+    url = "github:frdminc/sudo-secretspec/v0.21.1-sudo.7";
     inputs.nixpkgs.follows = "nixpkgs";
   };
 
