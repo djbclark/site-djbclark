@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""Inside-out macOS code-signing helper for staged Paseo.app fork builds.
+
+Ad-hoc signed Electron builds carry a per-build `designated => cdhash H"..."`
+requirement, causing macOS TCC (Full Disk Access) to reset after every install.
+Signing a staged `Paseo.app` inside-out with a persistent Apple Development or
+Developer ID identity produces a stable designated requirement anchored to the
+bundle identifier and signing certificate so macOS preserves TCC grants across
+subsequent builds.
+
+Never embeds personal certificate names, emails, SHA-1 hashes, or Team IDs;
+pass `--identity`, set `PASEO_SIGN_IDENTITY`, or pass `--auto` to select the
+sole valid Keychain code-signing identity.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+DEFAULT_ENTITLEMENTS_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+  <true/>
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
+</dict>
+</plist>
+"""
+
+MACHO_MAGICS = {
+    b"\xcf\xfa\xed\xfe",
+    b"\xce\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xfe\xed\xfa\xce",
+}
+
+IDENTITY_LINE_RE = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"\s*$')
+
+
+def is_macho(path: pathlib.Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        with path.open("rb") as handle:
+            return handle.read(4) in MACHO_MAGICS
+    except OSError:
+        return False
+
+
+def discover_single_identity() -> tuple[str, str]:
+    proc = subprocess.run(
+        ["security", "find-identity", "-v", "-p", "codesigning"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    matches: list[tuple[str, str]] = []
+    for line in proc.stdout.splitlines():
+        found = IDENTITY_LINE_RE.match(line)
+        if found:
+            matches.append((found.group(1), found.group(2)))
+    if len(matches) == 0:
+        raise SystemExit(
+            "paseo-sign-app: no valid codesigning identity found in Keychain; "
+            "pass --identity or set PASEO_SIGN_IDENTITY"
+        )
+    if len(matches) > 1:
+        labels = ", ".join(f"{sha[:8]} ({cn})" for sha, cn in matches)
+        raise SystemExit(
+            f"paseo-sign-app: multiple valid codesigning identities found ({labels}); "
+            "pass --identity or set PASEO_SIGN_IDENTITY explicitly"
+        )
+    return matches[0]
+
+
+def sha256_file(path: pathlib.Path) -> str | None:
+    if not path.is_file():
+        return None
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def run_codesign(
+    target: pathlib.Path,
+    identity: str,
+    entitlements: pathlib.Path,
+) -> None:
+    cmd = [
+        "codesign",
+        "--force",
+        "--sign",
+        identity,
+        "--options",
+        "runtime",
+        "--entitlements",
+        str(entitlements),
+        str(target),
+    ]
+    proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise SystemExit(f"codesign failed on {target}: {detail}")
+
+
+def inspect_signature(app: pathlib.Path) -> dict[str, str | list[str] | None]:
+    verify = subprocess.run(
+        ["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if verify.returncode != 0:
+        detail = verify.stderr.strip() or verify.stdout.strip()
+        raise SystemExit(f"codesign --verify failed: {detail}")
+
+    info = subprocess.run(
+        ["codesign", "-dvvv", "-r", "-", str(app)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    parsed: dict[str, str | list[str] | None] = {
+        "identifier": None,
+        "teamIdentifier": None,
+        "cdhash": None,
+        "designatedRequirement": None,
+        "authorities": [],
+    }
+    authorities: list[str] = []
+    for line in (info.stdout + "\n" + info.stderr).splitlines():
+        if line.startswith("Identifier="):
+            parsed["identifier"] = line.split("=", 1)[1].strip()
+        elif line.startswith("TeamIdentifier="):
+            parsed["teamIdentifier"] = line.split("=", 1)[1].strip()
+        elif line.startswith("CDHash="):
+            parsed["cdhash"] = line.split("=", 1)[1].strip()
+        elif line.startswith("Authority="):
+            authorities.append(line.split("=", 1)[1].strip())
+        elif line.startswith("designated => "):
+            parsed["designatedRequirement"] = line.split("designated => ", 1)[1].strip()
+    parsed["authorities"] = authorities
+    return parsed
+
+
+def collect_targets(
+    app: pathlib.Path,
+) -> tuple[list[pathlib.Path], list[pathlib.Path], list[pathlib.Path]]:
+    contents = app / "Contents"
+    frameworks_dir = contents / "Frameworks"
+    bundle_exes: set[pathlib.Path] = set()
+    frameworks: list[pathlib.Path] = []
+    helpers: list[pathlib.Path] = []
+
+    if frameworks_dir.is_dir():
+        for entry in sorted(frameworks_dir.iterdir()):
+            if entry.suffix == ".framework":
+                frameworks.append(entry)
+                cand = entry / "Versions" / "Current" / entry.stem
+                if cand.exists():
+                    bundle_exes.add(cand.resolve())
+            elif entry.suffix == ".app":
+                helpers.append(entry)
+                mac_dir = entry / "Contents" / "MacOS"
+                if mac_dir.is_dir():
+                    for exe in mac_dir.iterdir():
+                        bundle_exes.add(exe.resolve())
+
+    main_mac_dir = contents / "MacOS"
+    if main_mac_dir.is_dir():
+        for exe in main_mac_dir.iterdir():
+            bundle_exes.add(exe.resolve())
+
+    machos: list[pathlib.Path] = []
+    for root, _dirs, files in os.walk(contents):
+        for filename in files:
+            candidate = pathlib.Path(root) / filename
+            if is_macho(candidate) and candidate.resolve() not in bundle_exes:
+                machos.append(candidate)
+    machos.sort(key=lambda item: (len(item.parts), str(item)), reverse=True)
+    return machos, frameworks, helpers
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Sign a staged Paseo.app bundle inside-out with a persistent macOS identity."
+    )
+    parser.add_argument(
+        "--app", required=True, type=pathlib.Path, help="Path to staged Paseo.app"
+    )
+    parser.add_argument(
+        "--identity",
+        default=os.environ.get("PASEO_SIGN_IDENTITY"),
+        help="Keychain codesigning identity (SHA-1 or CN). Defaults to $PASEO_SIGN_IDENTITY.",
+    )
+    parser.add_argument(
+        "--auto",
+        action="store_true",
+        help="Auto-select the sole valid codesigning identity in Keychain when --identity is unset.",
+    )
+    parser.add_argument(
+        "--entitlements", type=pathlib.Path, help="Main bundle entitlements plist"
+    )
+    parser.add_argument(
+        "--entitlements-inherit",
+        type=pathlib.Path,
+        help="Nested frameworks/helpers entitlements plist",
+    )
+    parser.add_argument(
+        "--allow-live-applications",
+        action="store_true",
+        help="Allow signing an app bundle under /Applications (refused by default).",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Print plan without signing"
+    )
+    parser.add_argument(
+        "--json", action="store_true", help="Print machine-readable JSON summary"
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    app = args.app.expanduser().resolve()
+    if not app.is_dir() or app.suffix != ".app" or not (app / "Contents").is_dir():
+        raise SystemExit(f"paseo-sign-app: not a valid macOS .app bundle: {app}")
+
+    applications_root = pathlib.Path("/Applications").resolve()
+    if not args.allow_live_applications and (
+        app == applications_root or applications_root in app.parents
+    ):
+        raise SystemExit(
+            f"paseo-sign-app: refusing to sign live bundle under /Applications ({app}); "
+            "sign a staged copy or pass --allow-live-applications"
+        )
+
+    identity: str | None = args.identity
+    identity_label: str | None = None
+    if not identity:
+        if args.auto:
+            identity, identity_label = discover_single_identity()
+        else:
+            raise SystemExit(
+                "paseo-sign-app: pass --identity <SHA1|CN>, set PASEO_SIGN_IDENTITY, or pass --auto"
+            )
+
+    machos, frameworks, helpers = collect_targets(app)
+    if args.dry_run:
+        summary = {
+            "dryRun": True,
+            "app": str(app),
+            "identity": identity,
+            "identityLabel": identity_label,
+            "nestedMachOs": len(machos),
+            "frameworks": [p.name for p in frameworks],
+            "helpers": [p.name for p in helpers],
+        }
+        print(json.dumps(summary, indent=2) if args.json else summary)
+        return 0
+
+    with tempfile.TemporaryDirectory(prefix="paseo-sign-entitlements-") as tmpdir:
+        default_plist = pathlib.Path(tmpdir) / "entitlements.plist"
+        default_plist.write_text(DEFAULT_ENTITLEMENTS_PLIST, encoding="utf-8")
+        ent_main = (
+            args.entitlements.expanduser().resolve()
+            if args.entitlements
+            else default_plist
+        )
+        ent_inherit = (
+            args.entitlements_inherit.expanduser().resolve()
+            if args.entitlements_inherit
+            else ent_main
+        )
+        for plist in (ent_main, ent_inherit):
+            if not plist.is_file():
+                raise SystemExit(
+                    f"paseo-sign-app: entitlements plist not found: {plist}"
+                )
+
+        for macho in machos:
+            run_codesign(macho, identity, ent_inherit)
+        for framework in frameworks:
+            run_codesign(framework, identity, ent_inherit)
+        for helper in helpers:
+            run_codesign(helper, identity, ent_inherit)
+        run_codesign(app, identity, ent_main)
+
+    sig = inspect_signature(app)
+    asar_sha = sha256_file(app / "Contents" / "Resources" / "app.asar")
+    result = {
+        "app": str(app),
+        "verified": True,
+        "signedMachOs": len(machos),
+        "signedFrameworks": len(frameworks),
+        "signedHelpers": len(helpers),
+        "appAsarSha256": asar_sha,
+        **sig,
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"OK signed {app} ({len(machos)} Mach-O, {len(frameworks)} frameworks, "
+            f"{len(helpers)} helpers)\n"
+            f"  Identifier: {sig['identifier']}\n"
+            f"  TeamIdentifier: {sig['teamIdentifier']}\n"
+            f"  CDHash: {sig['cdhash']}\n"
+            f"  Designated: {sig['designatedRequirement']}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
