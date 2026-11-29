@@ -1,27 +1,35 @@
 #!/usr/bin/env python3
-"""Watch the pull requests, issues and security advisories we wait on; ping Hermes on news.
+"""Watch the pull requests, issues, discussions and security advisories we wait on; ping Hermes on news.
 No model, stdlib only.
 
-  fleet-watch prs        [--state-dir D] add|rm OWNER/REPO N [N...]      (also: ls)
-  fleet-watch issues     [--state-dir D] add|rm OWNER/REPO N [N...]      (also: ls)
-  fleet-watch advisories [--state-dir D] add|rm OWNER/REPO GHSA-xxxx-xxxx-xxxx   (also: ls)
-  fleet-watch prs|issues|advisories [--state-dir D] check [--dry-run]    (check covers all three kinds)
+  fleet-watch prs         [--state-dir D] add|rm OWNER/REPO N [N...]      (also: ls)
+  fleet-watch issues      [--state-dir D] add|rm OWNER/REPO N [N...]      (also: ls)
+  fleet-watch discussions [--state-dir D] add|rm OWNER/REPO N [N...]      (also: ls)
+  fleet-watch advisories  [--state-dir D] add|rm OWNER/REPO GHSA-xxxx-xxxx-xxxx   (also: ls)
+  fleet-watch prs|issues|discussions|advisories [--state-dir D] check [--dry-run] (check covers all four kinds)
 
 The watch list and per-item state are one JSON file, <state-dir>/prs.json (written atomically;
-the `issues` and `advisories` keys are added on first use, so a file from before them loads as
-it is). One GraphQL query per repo batches that repo's active PRs and issues together.
+the `issues`, `discussions` and `advisories` keys are added on first use, so a file from before
+them loads as it is). Declarative drop-in files in <state-dir>/watch.d/*.json (each a dict or list
+of dicts: {"kind": "prs"|"issues"|"discussions"|"advisories", "repo": "OWNER/REPO", "targets": [...]})
+are synced into state on check/ls without clobbering existing baselines or closed entries. Removing
+a drop-in file alone does not delete already-imported items from prs.json (remove or edit the drop-in
+first, then run `fleet-watch <kind> rm`; `rm` refuses to delete an item while a drop-in still declares
+it). One GraphQL query per repo batches that repo's active PRs, issues and discussions together.
 Events that ping, one ping per item per run:
   prs: <PR URL> <event; event>   a new issue comment, a new review, CI turning FAILURE/ERROR on
       the current head (once per head sha and failed check set), merged / closed without merge
   issues: <issue URL> <event; event>   new comments, closed (as completed / not planned /
       duplicate), reopened
+  discussions: <discussion URL> <event; event>   new comments or nested replies, marked answered,
+      closed (as resolved / outdated / duplicate)
   advisory: <advisory URL> <event; event>   state change, CVE assigned, published, closed,
       collaborator count change, new comment count, or a bare "updated"
-A merged / closed PR, a closed issue, and a published / closed advisory pings once and goes
-inactive (no longer fetched). Events by the authenticated user are left out; bots count. The
-first time an item is seen is a silent baseline. Pings never carry titles, bodies, summaries,
-descriptions or comment text: third-party text stays out of Hermes (F-CRIT-1, the paused
-upstream watcher), and a private advisory's text never leaves GitHub.
+A merged / closed PR, a closed issue, a closed discussion, and a published / closed advisory pings
+once and goes inactive (no longer fetched). Events by the authenticated user are left out; bots
+count. The first time an item is seen is a silent baseline. Pings never carry titles, bodies,
+summaries, descriptions or comment text: third-party text stays out of Hermes (F-CRIT-1, the
+paused upstream watcher), and a private advisory's text never leaves GitHub.
 
 Advisories are fetched with REST `GET repos/OWNER/REPO/security-advisories/GHSA` (one call per
 advisory per run; a private one needs access to it, a 403/404 is a fetch failure like any
@@ -41,6 +49,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -54,13 +63,15 @@ UNSAFE = re.compile(r'[^A-Za-z0-9 ._:/#@+-]')
 FAIL_FAILS_AFTER = 6
 SEEN_CAP = 300
 CI_CAP = 50
+WATCH_DROPIN_MAX_BYTES = 64 * 1024
 FAILED_CONCLUSIONS = {'FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE', 'CANCELLED'}
 FAILED_STATES = {'FAILURE', 'ERROR'}
 CLOSE_REASONS = {'COMPLETED': 'completed', 'NOT_PLANNED': 'not planned', 'DUPLICATE': 'duplicate'}
+DISCUSSION_CLOSE_REASONS = {'RESOLVED': 'resolved', 'OUTDATED': 'outdated', 'DUPLICATE': 'duplicate'}
 DONE_ADVISORY_STATES = ('published', 'closed')
 DEFAULT_TARGET = 'telegram:838808636:44130'
-KINDS = ('prs', 'issues', 'advisories')
-LABEL = {'prs': 'prs', 'issues': 'issues', 'advisories': 'advisory'}
+KINDS = ('prs', 'issues', 'discussions', 'advisories')
+LABEL = {'prs': 'prs', 'issues': 'issues', 'discussions': 'discussions', 'advisories': 'advisory'}
 
 QUERY_HEAD = 'query($owner:String!, $repo:String!) { repository(owner:$owner, name:$repo) {\n'
 QUERY_PR = '''  p%(n)d: pullRequest(number:%(n)d) {
@@ -77,7 +88,14 @@ QUERY_ISSUE = '''  i%(n)d: issue(number:%(n)d) {
     timelineItems(last:10, itemTypes:[REOPENED_EVENT]) { nodes { __typename ... on ReopenedEvent { id } } }
   }
 '''
+QUERY_DISCUSSION = '''  d%(n)d: discussion(number:%(n)d) {
+    closed stateReason isAnswered answerChosenAt url
+    comments(last:30) { nodes { id createdAt author { login }
+      replies(last:20) { nodes { id createdAt author { login } } } } }
+  }
+'''
 QUERY_KIND = '  x%(n)d: issueOrPullRequest(number:%(n)d) { __typename }\n'
+QUERY_DISCUSSION_KIND = '  d%(n)d: discussion(number:%(n)d) { __typename }\n'
 QUERY_TAIL = '} }\n'
 
 
@@ -119,15 +137,106 @@ class Watcher:
     # ---- state -------------------------------------------------------
     def load(self):
         if not self.path.exists():
-            return {'version': 1, 'prs': {}, 'issues': {}, 'advisories': {}, 'fetch': {}}
+            return {'version': 1, 'prs': {}, 'issues': {}, 'discussions': {}, 'advisories': {}, 'fetch': {}}
         data = json.loads(self.path.read_text())
         if not isinstance(data, dict) or not isinstance(data.get('prs'), dict):
             raise ValueError('malformed %s' % self.path)
-        for kind in ('issues', 'advisories'):
+        for kind in ('issues', 'discussions', 'advisories'):
             if not isinstance(data.setdefault(kind, {}), dict):
                 raise ValueError('malformed %s' % self.path)
         data.setdefault('fetch', {})
         return data
+
+    def read_watch_dir(self, *, warn=True):
+        """Read and validate declarative drop-in files from `<state-dir>/watch.d/*.json`.
+
+        Opens `watch.d` and each entry with `O_NOFOLLOW` + regular-file/size checks, ignores
+        hidden/temp `.*` files, validates an ENTIRE file atomically before accepting any of its
+        entries, catches `RecursionError`, and skips malformed files with a content-free warning
+        (never writing `fleet-watch.log` when `--dry-run`). Returns list of `(filename, kind, repo, target)`.
+        """
+        watch_dir = self.dir / 'watch.d'
+        dir_fd = -1
+        declared = []
+        try:
+            dir_fd = os.open(
+                str(watch_dir),
+                os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0),
+            )
+            if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+                return []
+            entries = sorted(os.listdir(dir_fd))
+            for name in entries:
+                if name.startswith('.') or not name.endswith('.json') or '/' in name or '\0' in name:
+                    continue
+                fd = -1
+                try:
+                    fd = os.open(
+                        name,
+                        os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0),
+                        dir_fd=dir_fd,
+                    )
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > WATCH_DROPIN_MAX_BYTES:
+                        raise ValueError('not a regular file or exceeds size cap')
+                    with os.fdopen(fd, 'rb') as fh:
+                        fd = -1
+                        raw = fh.read(WATCH_DROPIN_MAX_BYTES + 1)
+                    if len(raw) > WATCH_DROPIN_MAX_BYTES:
+                        raise ValueError('exceeds size cap')
+                    payload = json.loads(raw.decode('utf-8'))
+                    records = payload if isinstance(payload, list) else [payload]
+                    file_items = []
+                    for rec in records:
+                        if not isinstance(rec, dict):
+                            raise ValueError('record must be an object')
+                        kind = rec.get('kind')
+                        if kind not in KINDS:
+                            raise ValueError('unsupported kind')
+                        repo = rec.get('repo')
+                        if not isinstance(repo, str):
+                            raise ValueError('missing repo')
+                        raw_targets = rec.get('targets')
+                        if raw_targets is None:
+                            for singular in ('target', 'number', 'ghsa'):
+                                if singular in rec and rec[singular] is not None:
+                                    raw_targets = [rec[singular]]
+                                    break
+                        if not isinstance(raw_targets, list) or not raw_targets:
+                            raise ValueError('missing targets')
+                        str_targets = []
+                        for t in raw_targets:
+                            if isinstance(t, bool) or not isinstance(t, (int, str)):
+                                raise ValueError('bad target type')
+                            str_targets.append(str(t))
+                        for target in parse_targets(kind, repo, str_targets):
+                            file_items.append((name, kind, repo, target))
+                    declared.extend(file_items)
+                except (OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError) as err:
+                    if warn:
+                        msg = 'watch.d/%s skipped: %s' % (clean(name), type(err).__name__)
+                        if not self.dry:
+                            log_line(self.dir, msg)
+                        print('fleet-watch: %s' % msg, file=sys.stderr)
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+        except OSError:
+            return []
+        finally:
+            if dir_fd >= 0:
+                os.close(dir_fd)
+        return declared
+
+    def sync_watch_dir(self, state):
+        """Insert any newly declared `(kind, repo, target)` from `watch.d/*.json` into `state`."""
+        changed = False
+        for _name, kind, repo, target in self.read_watch_dir(warn=True):
+            key = item_key(repo, target)
+            if key not in state[kind]:
+                state[kind][key] = new_entry(kind, repo, target)
+                changed = True
+        return changed
 
     def save(self, state):
         if not self.dry:
@@ -202,13 +311,16 @@ class Watcher:
             raise ValueError('graphql returned no repository')
         return repository
 
-    def fetch_repo(self, repo, pr_numbers, issue_numbers=()):
-        """One GraphQL call for the repo. Returns ({number: pr}, {number: issue}), a value None when
-        missing; raises on a failed call."""
-        body = ''.join(QUERY_PR % {'n': n} for n in pr_numbers) + ''.join(QUERY_ISSUE % {'n': n} for n in issue_numbers)
+    def fetch_repo(self, repo, pr_numbers, issue_numbers=(), discussion_numbers=()):
+        """One GraphQL call for the repo. Returns ({number: pr}, {number: issue}, {number: discussion}),
+        a value None when missing; raises on a failed call."""
+        body = (''.join(QUERY_PR % {'n': n} for n in pr_numbers)
+                + ''.join(QUERY_ISSUE % {'n': n} for n in issue_numbers)
+                + ''.join(QUERY_DISCUSSION % {'n': n} for n in discussion_numbers))
         repository = self.graphql_repository(repo, body)
         return ({n: repository.get('p%d' % n) for n in pr_numbers},
-                {n: repository.get('i%d' % n) for n in issue_numbers})
+                {n: repository.get('i%d' % n) for n in issue_numbers},
+                {n: repository.get('d%d' % n) for n in discussion_numbers})
 
     def fetch_advisory(self, repo, ghsa):
         """REST GET of one repository security advisory; returns the snapshot of the fields we track.
@@ -307,6 +419,34 @@ class Watcher:
             events.append('closed as ' + reason if reason else 'closed')
         return events, delta
 
+    def examine_discussion(self, entry, discussion, me):
+        """Return (events, delta) for a fetched GitHub Discussion (top-level comments + nested replies)."""
+        all_comments = []
+        seen_in_fetch = set()
+        for c in ((discussion.get('comments') or {}).get('nodes')) or []:
+            if isinstance(c, dict) and c.get('id') and c['id'] not in seen_in_fetch:
+                seen_in_fetch.add(c['id'])
+                all_comments.append(c)
+            for rep in (((c or {}).get('replies') or {}).get('nodes')) or []:
+                if isinstance(rep, dict) and rep.get('id') and rep['id'] not in seen_in_fetch:
+                    seen_in_fetch.add(rep['id'])
+                    all_comments.append(rep)
+        answered = bool(discussion.get('isAnswered') or discussion.get('answerChosenAt'))
+        closed = bool(discussion.get('closed'))
+        delta = {'comments': [c['id'] for c in all_comments], 'answered': answered, 'closed': closed}
+        if not entry.get('baselined'):
+            return None, delta
+        events = []
+        said = self.comment_event(all_comments, set(entry.get('seen_comments', [])), me)
+        if said:
+            events.append(said)
+        if answered and not entry.get('answered'):
+            events.append('marked answered')
+        if closed:
+            reason = DISCUSSION_CLOSE_REASONS.get(discussion.get('stateReason'))
+            events.append('closed as ' + reason if reason else 'closed')
+        return events, delta
+
     # ---- one advisory --------------------------------------------------
     @staticmethod
     def advisory_snapshot(advisory):
@@ -378,14 +518,20 @@ class Watcher:
                          ('seen_reopens', delta.get('reopens'))):
             if ids is None:
                 continue
-            merged = list(entry.get(key, []))
-            merged += [i for i in ids if i not in merged]
-            entry[key] = merged[-SEEN_CAP:]
+            # Preserve EVERY ID from the current snapshot (discussions can hold up to 630 IDs:
+            # 30 comments x 21) plus bounded older IDs up to max(SEEN_CAP, len(current)).
+            current = list(dict.fromkeys(ids))
+            cur_set = set(current)
+            older = [i for i in entry.get(key, []) if i not in cur_set]
+            keep_old = max(SEEN_CAP - len(current), 0)
+            entry[key] = (older[-keep_old:] if keep_old else []) + current
         if delta.get('ci'):
             pinged = list(entry.get('ci_pinged', []))
             if delta['ci'] not in pinged:
                 pinged.append(delta['ci'])
             entry['ci_pinged'] = pinged[-CI_CAP:]
+        if delta.get('answered'):
+            entry['answered'] = True
         entry['baselined'] = True
         if delta['closed']:
             entry['active'] = False
@@ -415,34 +561,40 @@ class Watcher:
 
     def check(self):
         state = self.load()
+        synced = self.sync_watch_dir(state)
         groups = {}
-        for kind in ('prs', 'issues'):
+        for kind in ('prs', 'issues', 'discussions'):
             for key, entry in sorted(state[kind].items()):
                 if entry.get('active', True):
-                    groups.setdefault(entry['repo'], {'prs': [], 'issues': []})[kind].append(entry['number'])
+                    groups.setdefault(entry['repo'], {'prs': [], 'issues': [], 'discussions': []})[kind].append(entry['number'])
         advisories = [(k, e) for k, e in sorted(state['advisories'].items()) if e.get('active', True)]
         if not groups and not advisories:
+            if synced:
+                self.save(state)
             self.info('nothing active to check')
             return 0
         me = self.whoami(state) if groups else ''
         errors = 0
         for repo, group in sorted(groups.items()):
             failed = None
-            prs, issues = {}, {}
+            prs, issues, discussions = {}, {}, {}
             try:
-                prs, issues = self.fetch_repo(repo, group['prs'], group['issues'])
+                prs, issues, discussions = self.fetch_repo(repo, group['prs'], group['issues'], group['discussions'])
                 missing = []
                 if [n for n, pr in prs.items() if not isinstance(pr, dict)]:
                     missing.append('PR(s) not found: %s' % ','.join('#%d' % n for n, pr in prs.items() if not isinstance(pr, dict)))
                 if [n for n, item in issues.items() if not isinstance(item, dict)]:
                     missing.append('issue(s) not found: %s' % ','.join('#%d' % n for n, item in issues.items() if not isinstance(item, dict)))
+                if [n for n, disc in discussions.items() if not isinstance(disc, dict)]:
+                    missing.append('discussion(s) not found: %s' % ','.join('#%d' % n for n, disc in discussions.items() if not isinstance(disc, dict)))
                 if missing:
                     # A missing alias counts as the repo's fetch failure, but the items that did come back are still processed.
                     failed = 'ValueError: ' + '; '.join(missing)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 failed = '%s: %s' % (type(error).__name__, error)
-                prs, issues = {}, {}
-            errors += self.account(state, repo, failed, 'prs' if group['prs'] else 'issues', repo)
+                prs, issues, discussions = {}, {}, {}
+            repo_label = 'prs' if group['prs'] else ('issues' if group['issues'] else 'discussions')
+            errors += self.account(state, repo, failed, repo_label, repo)
             # Good aliases are processed even when a sibling alias was missing.
             for number in group['prs']:
                 pr = prs.get(number)
@@ -452,6 +604,10 @@ class Watcher:
                 issue = issues.get(number)
                 if isinstance(issue, dict):
                     self.one_issue(state, repo, number, issue, me)
+            for number in group['discussions']:
+                disc = discussions.get(number)
+                if isinstance(disc, dict):
+                    self.one_discussion(state, repo, number, disc, me)
             self.save(state)
         for key, entry in advisories:
             repo, ghsa = entry['repo'], entry['ghsa']
@@ -501,6 +657,13 @@ class Watcher:
         note = ', already closed' if delta['closed'] else ''
         self.deliver('issues', url, entry, events, delta, self.apply, note)
 
+    def one_discussion(self, state, repo, number, discussion, me):
+        entry = state['discussions']['%s#%d' % (repo, number)]
+        url = 'https://github.com/%s/discussions/%d' % (repo, number)
+        events, delta = self.examine_discussion(entry, discussion, me)
+        note = ', already closed' if delta['closed'] else ''
+        self.deliver('discussions', url, entry, events, delta, self.apply, note)
+
     def one_advisory(self, entry, repo, ghsa, snap):
         url = 'https://github.com/%s/security/advisories/%s' % (repo, ghsa)
         events, delta = self.examine_advisory(entry, snap)
@@ -529,6 +692,21 @@ class Watcher:
         if problems:
             raise ValueError('; '.join(problems))
 
+    def verify_discussions(self, repo, numbers):
+        """Refuse discussion numbers that do not exist in `repo`. One GraphQL call."""
+        try:
+            repository = self.graphql_repository(repo, ''.join(QUERY_DISCUSSION_KIND % {'n': n} for n in numbers))
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ValueError('cannot check %s with GitHub (%s)' % (repo, type(error).__name__))
+        problems = []
+        for n in numbers:
+            node = repository.get('d%d' % n)
+            found = node.get('__typename') if isinstance(node, dict) else None
+            if found != 'Discussion':
+                problems.append('%s discussion #%d does not exist' % (repo, n))
+        if problems:
+            raise ValueError('; '.join(problems))
+
 
 # ---- list management ---------------------------------------------------
 def parse_targets(kind, repo, targets):
@@ -542,7 +720,8 @@ def parse_targets(kind, repo, targets):
             out.append(text)
         else:
             if not re.fullmatch(r'[1-9][0-9]{0,8}', text):
-                raise ValueError('%s number must be a positive integer, got %r' % ('PR' if kind == 'prs' else 'issue', clean(text)))
+                word = {'prs': 'PR', 'issues': 'issue', 'discussions': 'discussion'}[kind]
+                raise ValueError('%s number must be a positive integer, got %r' % (word, clean(text)))
             out.append(int(text))
     return out
 
@@ -558,6 +737,9 @@ def new_entry(kind, repo, target):
     if kind == 'issues':
         return {'repo': repo, 'number': target, 'active': True, 'baselined': False,
                 'seen_comments': [], 'seen_reopens': []}
+    if kind == 'discussions':
+        return {'repo': repo, 'number': target, 'active': True, 'baselined': False,
+                'seen_comments': [], 'answered': False}
     return {'repo': repo, 'ghsa': target, 'active': True, 'baselined': False}
 
 
@@ -573,8 +755,10 @@ def command_add(watcher, kind, repo, targets):
                 print('%s: %s already watched' % (label, item_key(repo, target)))
             elif target not in todo:
                 todo.append(target)
-        if kind != 'advisories' and todo:
+        if kind in ('prs', 'issues') and todo:
             watcher.verify_kind(repo, todo, 'PullRequest' if kind == 'prs' else 'Issue')
+        elif kind == 'discussions' and todo:
+            watcher.verify_discussions(repo, todo)
         for target in todo:
             state[kind][item_key(repo, target)] = new_entry(kind, repo, target)
             print('%s: watching %s (baseline on the next check)' % (label, item_key(repo, target)))
@@ -586,6 +770,16 @@ def command_rm(watcher, kind, repo, targets):
     items = parse_targets(kind, repo, targets)
     label = LABEL[kind]
     with watcher.locked():
+        declared = {}
+        for fname, dk, drepo, dtarget in watcher.read_watch_dir(warn=False):
+            if dk == kind:
+                declared.setdefault(item_key(drepo, dtarget), []).append(fname)
+        blocked = [
+            '%s is still declared in watch.d/%s' % (item_key(repo, t), clean(declared[item_key(repo, t)][0]))
+            for t in items if item_key(repo, t) in declared
+        ]
+        if blocked:
+            raise ValueError('; '.join(blocked) + ' — remove or edit the watch.d file first, then run rm')
         state = watcher.load()
         for target in items:
             key = item_key(repo, target)
@@ -595,7 +789,7 @@ def command_rm(watcher, kind, repo, targets):
                 print('%s: removed %s' % (label, key))
             if kind == 'advisories':
                 state['fetch'].pop('advisory:' + key, None)
-        if not any(e['repo'] == repo for k in ('prs', 'issues') for e in state[k].values()):
+        if not any(e['repo'] == repo for k in ('prs', 'issues', 'discussions') for e in state[k].values()):
             state['fetch'].pop(repo, None)
         watcher.save(state)
     return 0
@@ -603,6 +797,7 @@ def command_rm(watcher, kind, repo, targets):
 
 def command_ls(watcher, kind):
     state = watcher.load()
+    watcher.sync_watch_dir(state)
     if not state[kind]:
         print('%s: nothing watched' % LABEL[kind])
     for key, entry in sorted(state[kind].items()):
