@@ -3,32 +3,41 @@
 No model, stdlib only.
 
   fleet-watch checks-d [--state-dir D] ls
-  fleet-watch checks-d [--state-dir D] run [--dry-run] [--timeout SECS] [--total-timeout SECS]
+  fleet-watch checks-d [--state-dir D] run [--dry-run] [--show-output] [--timeout SECS] [--total-timeout SECS]
   fleet-watch checks-d [--state-dir D] --scheduled
 
+Environment:
+  FLEET_WATCH_STATE                   state directory (default ~/.local/state/fleet-watch)
+  FLEET_WATCH_CHECKS_D_TIMEOUT        per-script timeout in seconds (default 60, 1..300)
+  FLEET_WATCH_CHECKS_D_TOTAL_TIMEOUT  total pass timeout in seconds (default 180, 1..600)
+  FLEET_WATCH_CHECKS_D_FAIL_AFTER     consecutive failures before Hermes alert (default 3, 1..100)
+  HERMES_BIN / HERMES_PING_TARGET     Hermes binary and target (inherited from fleet-watch)
+
 Security and isolation invariants:
-  - <state-dir> and <state-dir>/checks.d must be real directories (O_NOFOLLOW), owned by
-    the current effective UID, and not group- or world-writable (mode & 0o022 == 0).
-  - Each drop-in name must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ (hidden dotfiles and
-    backup/doc suffixes such as .tmp, .bak, .disabled, .md, .txt, .json are skipped).
-  - Regular files and symlinks to regular files are supported: symlinks must be owned by
-    the current effective UID, and every ancestor directory of the resolved target must be
-    owned by the current effective UID or root with (mode & 0o022) == 0. The target itself
-    must be a regular file (S_ISREG, opened with O_NOFOLLOW | O_NONBLOCK), owned by the
-    current effective UID, not group/world-writable, and owner-executable (mode & 0o100).
-  - Scripts run one at a time in sorted name order under an exclusive flock on
-    <state-dir>/checks.d.lock (0600, O_NOFOLLOW). In --scheduled mode, an already-held lock
-    exits 0 quietly so overlapping launchd runs never pile up.
-  - Each script runs in its own process group (start_new_session=True) with bounded
-    per-script and total-pass timeouts (SIGTERM then SIGKILL on the process group if
-    exceeded) and bounded stdout/stderr capture (32 KiB per stream).
-  - Zero secrets on argv. Scripts receive FLEET_WATCH_STATE_DIR, FLEET_WATCH_CHECKS_D_DIR,
-    FLEET_WATCH_DRY_RUN, FLEET_WATCH_SCHEDULED, plus inherited HERMES_BIN / HERMES_PING_TARGET.
-  - --dry-run validates and prints the execution plan without executing arbitrary scripts.
-  - Failure of one script never stops later scripts. Consecutive failures are tracked in
-    <state-dir>/checks-d-state.json (0600, atomic write): after FLEET_WATCH_CHECKS_D_FAIL_AFTER
-    consecutive failures (default 3), one sanitized Hermes ping is sent (script name + exit
-    code / timeout only, never raw script output), and one recovery ping when it succeeds again.
+  - Every component of <state-dir> is validated (any symlink prefix such as macOS /var ->
+    /private/var must be caller- or root-owned in a trusted parent), and <state-dir> itself
+    is pinned to an open O_DIRECTORY|O_NOFOLLOW descriptor (`state_fd`) owned by the caller
+    with (mode & 0o022) == 0. All lock, state, and checks.d operations use `dir_fd=state_fd`.
+  - <state-dir>/checks.d must be a real directory (O_NOFOLLOW), owned by the caller, with
+    (mode & 0o022) == 0.
+  - Each drop-in name must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ (dotfiles and backup/doc
+    suffixes such as .tmp, .bak, .disabled, .md, .txt, .json are skipped).
+  - Regular files and caller-owned symlinks to regular files are supported; every ancestor
+    directory of the resolved target must be caller- or root-owned and non-group/world-writable
+    (root-owned sticky higher ancestors such as /tmp on Linux are allowed; immediate parents
+    must never be group/world-writable). The target itself must be a regular file opened with
+    O_NOFOLLOW|O_NONBLOCK, owned by the caller, non-group/world-writable, and owner-executable.
+  - Scripts run one at a time in sorted name order under an exclusive flock on checks.d.lock
+    (0600, O_NOFOLLOW, dir_fd=state_fd; unsafe existing lock files are rejected before chmod).
+  - Each script runs in its own session (start_new_session=True) with live bounded stdout/stderr
+    draining (32 KiB cap per stream in memory, excess discarded on the fly — no unbounded temp
+    files). On timeout, SIGTERM is sent to the entire process group, followed by waiting until
+    the whole group exits (killpg(pgid, 0) -> ESRCH) or SIGKILLing remaining group members.
+  - Scheduled and default diagnostics print only generated status (script name + exit code or
+    timeout), never raw script output; pass --show-output on manual `run` to inspect output.
+  - Total pass budget (--total-timeout) covers both script execution and queued Hermes pings.
+  - State persistence (<state-dir>/checks-d-state.json, 0600, atomic dir_fd replace) is bounded
+    to MAX_TRACKED_SCRIPTS and MAX_STATE_BYTES, and surfaces load/save errors explicitly.
 """
 from __future__ import annotations
 
@@ -39,12 +48,12 @@ import json
 import math
 import os
 import re
+import select
 import shutil
 import signal
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,7 +61,7 @@ from typing import Any
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 SKIP_SUFFIXES = (".tmp", ".bak", ".disabled", ".orig", ".swp", ".md", ".txt", ".json", "~")
-CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 
 DEFAULT_SCRIPT_TIMEOUT = 60.0
 MIN_SCRIPT_TIMEOUT = 1.0
@@ -62,7 +71,9 @@ MAX_TOTAL_TIMEOUT = 600.0
 DEFAULT_FAIL_AFTER = 3
 MAX_OUTPUT_BYTES = 32 * 1024
 MAX_STATE_BYTES = 256 * 1024
+MAX_TRACKED_SCRIPTS = 500
 TERM_GRACE_SECS = 2.0
+KILL_REAP_SECS = 2.0
 DEFAULT_TARGET = "telegram:838808636:44130"
 
 
@@ -112,49 +123,48 @@ def _default_state_dir() -> Path:
     return Path.home() / ".local" / "state" / "fleet-watch"
 
 
-def _open_dir_nofollow(path: Path) -> tuple[int | None, os.stat_result | None, str | None]:
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | os.O_CLOEXEC
-    try:
-        fd = os.open(str(path), flags)
-    except FileNotFoundError:
-        return None, None, "missing"
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-            return None, None, f"not a real directory ({exc.strerror})"
-        return None, None, f"cannot open directory ({exc.strerror})"
-    try:
-        st = os.fstat(fd)
-    except OSError as exc:
-        os.close(fd)
-        return None, None, f"cannot stat directory ({exc.strerror})"
+def _verify_dir_mode(st: os.stat_result, path_label: str, *, uid: int, allow_root: bool, allow_root_sticky: bool) -> str | None:
     if not stat.S_ISDIR(st.st_mode):
-        os.close(fd)
-        return None, None, "not a directory"
-    return fd, st, None
+        return f"not a directory: {path_label}"
+    allowed = {uid, 0} if allow_root else {uid}
+    if st.st_uid not in allowed:
+        return f"untrusted owner uid={st.st_uid} on {path_label}"
+    if (st.st_mode & 0o022) != 0:
+        if not (allow_root_sticky and st.st_uid == 0 and (st.st_mode & stat.S_ISVTX) != 0):
+            return f"group/world writable mode={oct(stat.S_IMODE(st.st_mode))} on {path_label}"
+    return None
 
 
-def _check_owned_dir(path: Path, *, allow_root: bool = False) -> str | None:
+def _verify_path_components_and_ancestors(path: Path, *, allow_terminal_symlink: bool = False) -> str | None:
+    """Verify every component along the supplied path (including intermediate symlinks) and its resolved ancestors."""
     uid = os.geteuid()
-    fd, st, err = _open_dir_nofollow(path)
-    if err is not None or fd is None or st is None:
-        return err or "unavailable"
-    try:
-        allowed_uids = {uid, 0} if allow_root else {uid}
-        if st.st_uid not in allowed_uids:
-            return f"untrusted owner uid={st.st_uid}"
-        if (st.st_mode & 0o022) != 0:
-            return f"group/world writable mode={oct(stat.S_IMODE(st.st_mode))}"
-        return None
-    finally:
-        os.close(fd)
+    abs_path = Path(os.path.abspath(str(path)))
+    parts = abs_path.parts
+    cur = Path(parts[0])
+    for idx in range(1, len(parts)):
+        is_last = idx == len(parts) - 1
+        cur = cur / parts[idx]
+        try:
+            lst = os.lstat(cur)
+        except OSError as exc:
+            return f"cannot lstat {cur}: {exc.strerror}"
+        if stat.S_ISLNK(lst.st_mode):
+            if is_last and not allow_terminal_symlink:
+                return f"symlink not allowed: {cur}"
+            if lst.st_uid not in (uid, 0):
+                return f"untrusted symlink owner uid={lst.st_uid} on {cur}"
+            parent_st = os.lstat(cur.parent)
+            p_err = _verify_dir_mode(parent_st, str(cur.parent), uid=uid, allow_root=True, allow_root_sticky=True)
+            if p_err is not None:
+                return p_err
+    return None
 
 
 def _verify_ancestors_trusted(resolved_file: Path) -> str | None:
     """Verify every ancestor directory of resolved_file is owned by caller or root and safe.
 
     The immediate parent must not be group/world writable. Higher ancestors may be root-owned
-    sticky directories (e.g. /tmp with mode 1777 on Linux) because the sticky bit prevents
-    non-owners from replacing an owned child directory.
+    sticky directories (e.g. /tmp with mode 1777 on Linux).
     """
     uid = os.geteuid()
     immediate_parent = resolved_file.parent
@@ -170,18 +180,15 @@ def _verify_ancestors_trusted(resolved_file: Path) -> str | None:
             return f"cannot stat ancestor {cur}: {exc.strerror}"
         if stat.S_ISLNK(st.st_mode):
             return f"unexpected symlink ancestor {cur}"
-        if not stat.S_ISDIR(st.st_mode):
-            return f"non-directory ancestor {cur}"
-        if st.st_uid not in (uid, 0):
-            return f"untrusted ancestor owner uid={st.st_uid} on {cur}"
-        if (st.st_mode & 0o022) != 0:
-            is_root_sticky_higher = (
-                cur != immediate_parent
-                and st.st_uid == 0
-                and (st.st_mode & stat.S_ISVTX) != 0
-            )
-            if not is_root_sticky_higher:
-                return f"writable ancestor {cur} mode={oct(stat.S_IMODE(st.st_mode))}"
+        err = _verify_dir_mode(
+            st,
+            str(cur),
+            uid=uid,
+            allow_root=True,
+            allow_root_sticky=(cur != immediate_parent),
+        )
+        if err is not None:
+            return err
         parent = cur.parent
         if parent == cur:
             break
@@ -189,28 +196,59 @@ def _verify_ancestors_trusted(resolved_file: Path) -> str | None:
     return None
 
 
-def _verify_target_file(path: Path) -> str | None:
+def _open_pinned_state_dir(state_dir: Path) -> tuple[int | None, Path | None, str | None]:
+    """Validate state_dir (rejecting untrusted symlink prefixes) and return an anchored O_DIRECTORY fd."""
+    comp_err = _verify_path_components_and_ancestors(state_dir, allow_terminal_symlink=False)
+    if comp_err is not None:
+        return None, None, f"state dir {state_dir}: {comp_err}"
+    resolved = Path(os.path.realpath(str(state_dir)))
+    anc_err = _verify_ancestors_trusted(resolved / "placeholder")
+    if anc_err is not None:
+        return None, None, f"state dir {state_dir}: {anc_err}"
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(str(resolved), flags)
+    except FileNotFoundError:
+        return None, None, "missing"
+    except OSError as exc:
+        return None, None, f"state dir {state_dir}: cannot open ({exc.strerror})"
+    try:
+        st = os.fstat(fd)
+        err = _verify_dir_mode(st, str(state_dir), uid=os.geteuid(), allow_root=False, allow_root_sticky=False)
+        if err is not None:
+            os.close(fd)
+            return None, None, f"state dir {state_dir}: {err}"
+        return fd, resolved, None
+    except OSError as exc:
+        os.close(fd)
+        return None, None, f"state dir {state_dir}: stat failed ({exc.strerror})"
+
+
+def _open_verified_target(path: Path) -> tuple[int | None, os.stat_result | None, str | None]:
     uid = os.geteuid()
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     try:
         fd = os.open(str(path), flags)
     except OSError as exc:
-        return f"cannot open target ({exc.strerror})"
+        return None, None, f"cannot open target ({exc.strerror})"
     try:
         st = os.fstat(fd)
     except OSError as exc:
-        return f"cannot stat target ({exc.strerror})"
-    finally:
         os.close(fd)
+        return None, None, f"cannot stat target ({exc.strerror})"
     if not stat.S_ISREG(st.st_mode):
-        return "not a regular file"
+        os.close(fd)
+        return None, None, "not a regular file"
     if st.st_uid != uid:
-        return f"untrusted owner uid={st.st_uid}"
+        os.close(fd)
+        return None, None, f"untrusted owner uid={st.st_uid}"
     if (st.st_mode & 0o022) != 0:
-        return f"group/world writable mode={oct(stat.S_IMODE(st.st_mode))}"
+        os.close(fd)
+        return None, None, f"group/world writable mode={oct(stat.S_IMODE(st.st_mode))}"
     if (st.st_mode & 0o100) == 0:
-        return "not owner-executable"
-    return None
+        os.close(fd)
+        return None, None, "not owner-executable"
+    return fd, st, None
 
 
 def _inspect_entry(checks_dir: Path, dir_fd: int, name: str) -> CheckEntry | None:
@@ -233,7 +271,9 @@ def _inspect_entry(checks_dir: Path, dir_fd: int, name: str) -> CheckEntry | Non
         anc_err = _verify_ancestors_trusted(resolved)
         if anc_err is not None:
             return CheckEntry(name=name, valid=False, resolved=str(resolved), reason=anc_err)
-        file_err = _verify_target_file(resolved)
+        fd, _, file_err = _open_verified_target(resolved)
+        if fd is not None:
+            os.close(fd)
         if file_err is not None:
             return CheckEntry(name=name, valid=False, resolved=str(resolved), reason=file_err)
         return CheckEntry(name=name, valid=True, resolved=str(resolved))
@@ -261,61 +301,76 @@ def _inspect_entry(checks_dir: Path, dir_fd: int, name: str) -> CheckEntry | Non
         return CheckEntry(name=name, valid=False, reason=f"group/world writable mode={oct(stat.S_IMODE(st.st_mode))}")
     if (st.st_mode & 0o100) == 0:
         return CheckEntry(name=name, valid=False, reason="not owner-executable")
-    resolved = Path(os.path.realpath(str(checks_dir / name)))
+    resolved = checks_dir / name
     return CheckEntry(name=name, valid=True, resolved=str(resolved))
 
 
-def discover_checks(state_dir: Path) -> tuple[list[CheckEntry], str | None]:
-    """Validate state_dir and checks.d, then return sorted discovered entries.
+def discover_checks_anchored(state_dir: Path) -> tuple[int | None, Path | None, list[CheckEntry], str | None]:
+    """Pin state_dir to an fd, validate checks.d relative to it, and list sorted entries.
 
-    Returns (entries, fatal_error). Missing checks.d returns ([], None).
+    Returns (state_fd, resolved_state_dir, entries, fatal_error). Caller must close state_fd
+    if not None. Missing state_dir or missing checks.d returns (None, None, [], None).
     """
-    checks_dir = state_dir / "checks.d"
-    if not checks_dir.exists() and not checks_dir.is_symlink():
-        return [], None
+    state_fd, resolved_state, state_err = _open_pinned_state_dir(state_dir)
+    if state_err == "missing":
+        return None, None, [], None
+    if state_err is not None or state_fd is None or resolved_state is None:
+        return None, None, [], state_err or "state dir unavailable"
 
-    state_err = _check_owned_dir(state_dir, allow_root=False)
-    if state_err is not None:
-        return [], f"state dir {state_dir}: {state_err}"
-
-    dir_fd, st, open_err = _open_dir_nofollow(checks_dir)
-    if open_err == "missing":
-        return [], None
-    if open_err is not None or dir_fd is None or st is None:
-        return [], f"checks.d {checks_dir}: {open_err}"
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
-        uid = os.geteuid()
-        if st.st_uid != uid:
-            return [], f"checks.d {checks_dir}: untrusted owner uid={st.st_uid}"
-        if (st.st_mode & 0o022) != 0:
-            return [], f"checks.d {checks_dir}: group/world writable mode={oct(stat.S_IMODE(st.st_mode))}"
-        anc_err = _verify_ancestors_trusted(Path(os.path.realpath(str(checks_dir))) / "placeholder")
-        if anc_err is not None:
-            return [], f"checks.d {checks_dir}: {anc_err}"
-        names = sorted(os.listdir(dir_fd))
+        checks_fd = os.open("checks.d", flags, dir_fd=state_fd)
+    except FileNotFoundError:
+        os.close(state_fd)
+        return None, None, [], None
+    except OSError as exc:
+        os.close(state_fd)
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            return None, None, [], f"checks.d {resolved_state / 'checks.d'}: not a real directory ({exc.strerror})"
+        return None, None, [], f"checks.d {resolved_state / 'checks.d'}: cannot open ({exc.strerror})"
+
+    try:
+        st = os.fstat(checks_fd)
+        err = _verify_dir_mode(
+            st,
+            str(resolved_state / "checks.d"),
+            uid=os.geteuid(),
+            allow_root=False,
+            allow_root_sticky=False,
+        )
+        if err is not None:
+            os.close(state_fd)
+            return None, None, [], f"checks.d {resolved_state / 'checks.d'}: {err}"
+        checks_dir = resolved_state / "checks.d"
+        names = sorted(os.listdir(checks_fd))
         entries: list[CheckEntry] = []
         for name in names:
-            entry = _inspect_entry(checks_dir, dir_fd, name)
+            entry = _inspect_entry(checks_dir, checks_fd, name)
             if entry is not None:
                 entries.append(entry)
-        return entries, None
+        return state_fd, resolved_state, entries, None
+    except OSError as exc:
+        os.close(state_fd)
+        return None, None, [], f"checks.d scan failed: {exc.strerror}"
     finally:
-        os.close(dir_fd)
+        os.close(checks_fd)
 
 
-def _acquire_lock(state_dir: Path, *, nonblocking: bool) -> tuple[int | None, str | None]:
-    lock_path = state_dir / "checks.d.lock"
+def _acquire_lock(state_fd: int, *, nonblocking: bool) -> tuple[int | None, str | None]:
+    """Acquire exclusive flock on checks.d.lock anchored to state_fd; reject unsafe existing locks before chmod."""
     flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
-        fd = os.open(str(lock_path), flags, 0o600)
+        fd = os.open("checks.d.lock", flags, 0o600, dir_fd=state_fd)
     except OSError as exc:
-        return None, f"cannot open lock {lock_path}: {exc.strerror}"
+        return None, f"cannot open checks.d.lock: {exc.strerror}"
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
             os.close(fd)
-            return None, f"unsafe lock file {lock_path}"
-        os.fchmod(fd, 0o600)
+            return None, "unsafe checks.d.lock (non-regular or wrong owner)"
+        if (st.st_mode & 0o077) != 0:
+            os.close(fd)
+            return None, f"unsafe checks.d.lock permissions mode={oct(stat.S_IMODE(st.st_mode))}"
         op = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
         try:
             fcntl.flock(fd, op)
@@ -328,18 +383,22 @@ def _acquire_lock(state_dir: Path, *, nonblocking: bool) -> tuple[int | None, st
         return None, f"lock failed: {exc.strerror}"
 
 
-def _load_state(state_path: Path) -> dict[str, dict[str, Any]]:
+def _load_state(state_fd: int) -> tuple[dict[str, dict[str, Any]], str | None]:
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     try:
-        fd = os.open(str(state_path), flags)
+        fd = os.open("checks-d-state.json", flags, dir_fd=state_fd)
     except FileNotFoundError:
-        return {}
-    except OSError:
-        return {}
+        return {}, None
+    except OSError as exc:
+        return {}, f"cannot open checks-d-state.json ({exc.strerror})"
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_size > MAX_STATE_BYTES:
-            return {}
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            return {}, "unsafe checks-d-state.json (non-regular or wrong owner)"
+        if (st.st_mode & 0o077) != 0:
+            return {}, f"unsafe checks-d-state.json mode={oct(stat.S_IMODE(st.st_mode))}"
+        if st.st_size > MAX_STATE_BYTES:
+            return {}, f"checks-d-state.json exceeds {MAX_STATE_BYTES} byte cap"
         with os.fdopen(fd, "rb") as f:
             fd = -1
             raw = f.read(MAX_STATE_BYTES + 1)
@@ -347,57 +406,76 @@ def _load_state(state_path: Path) -> dict[str, dict[str, Any]]:
         if fd >= 0:
             os.close(fd)
     if len(raw) > MAX_STATE_BYTES:
-        return {}
+        return {}, f"checks-d-state.json exceeds {MAX_STATE_BYTES} byte cap"
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, RecursionError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    scripts = data.get("scripts")
-    if not isinstance(scripts, dict):
-        return {}
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        return {}, f"corrupt checks-d-state.json ({exc})"
+    if not isinstance(data, dict) or not isinstance(data.get("scripts"), dict):
+        return {}, "malformed checks-d-state.json structure"
     out: dict[str, dict[str, Any]] = {}
-    for k, v in scripts.items():
+    for k, v in data["scripts"].items():
         if isinstance(k, str) and isinstance(v, dict):
             out[k] = {
-                "failures": int(v.get("failures", 0)) if isinstance(v.get("failures"), int) else 0,
+                "failures": int(v.get("failures", 0)) if isinstance(v.get("failures"), int) and not isinstance(v.get("failures"), bool) else 0,
                 "alerted": bool(v.get("alerted", False)),
             }
-    return out
+    return out, None
 
 
-def _save_state(state_path: Path, scripts: dict[str, dict[str, Any]]) -> None:
-    payload = json.dumps({"version": 1, "scripts": scripts}, sort_keys=True, indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=".checks-d-state.", suffix=".tmp", dir=str(state_path.parent))
+def _save_state(state_fd: int, scripts: dict[str, dict[str, Any]]) -> str | None:
+    """Bound and atomically persist state anchored to state_fd."""
+    # Keep failing/alerted entries first, then alphabetically up to MAX_TRACKED_SCRIPTS.
+    if len(scripts) > MAX_TRACKED_SCRIPTS:
+        prioritized = sorted(
+            scripts.items(),
+            key=lambda kv: (0 if (kv[1].get("alerted") or kv[1].get("failures", 0) > 0) else 1, kv[0]),
+        )[:MAX_TRACKED_SCRIPTS]
+        bounded = dict(prioritized)
+    else:
+        bounded = dict(scripts)
+    payload_bytes = (json.dumps({"version": 1, "scripts": bounded}, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    if len(payload_bytes) > MAX_STATE_BYTES:
+        return f"serialized state ({len(payload_bytes)}B) exceeds {MAX_STATE_BYTES}B cap"
+
+    tmp_name = f".checks-d-state.{os.getpid()}.{time.monotonic_ns()}.tmp"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = -1
     try:
+        fd = os.open(tmp_name, flags, 0o600, dir_fd=state_fd)
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "wb") as f:
             fd = -1
-            f.write(payload)
+            f.write(payload_bytes)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_name, str(state_path))
-    except OSError:
+        os.replace(tmp_name, "checks-d-state.json", src_dir_fd=state_fd, dst_dir_fd=state_fd)
+        return None
+    except OSError as exc:
         if fd >= 0:
             os.close(fd)
         try:
-            os.unlink(tmp_name)
+            os.unlink(tmp_name, dir_fd=state_fd)
         except OSError:
             pass
-        raise
+        return f"cannot save checks-d-state.json ({exc.strerror})"
 
 
-def _resolve_hermes() -> tuple[str | None, str]:
+def _resolve_hermes(budget_s: float) -> tuple[str | None, str]:
     hermes = os.environ.get("HERMES_BIN") or os.environ.get("FLEET_WATCH_HERMES") or ""
     if not hermes:
         hermes = shutil.which("hermes") or str(Path.home() / ".local" / "bin" / "hermes")
     target = os.environ.get("HERMES_PING_TARGET") or os.environ.get("FLEET_WATCH_TO") or ""
-    if not target:
+    if not target and budget_s > 0.5:
         inbox_bin = Path(__file__).resolve().parent / "inbox-target"
         if inbox_bin.is_file() and os.access(str(inbox_bin), os.X_OK):
             try:
-                r = subprocess.run([str(inbox_bin)], capture_output=True, text=True, timeout=5)
+                r = subprocess.run(
+                    [str(inbox_bin)],
+                    capture_output=True,
+                    text=True,
+                    timeout=min(5.0, budget_s),
+                )
                 if r.returncode == 0 and r.stdout.strip():
                     target = r.stdout.strip().splitlines()[0].strip()
             except (OSError, subprocess.SubprocessError):
@@ -405,10 +483,18 @@ def _resolve_hermes() -> tuple[str | None, str]:
     return (hermes if hermes and os.path.isfile(hermes) and os.access(hermes, os.X_OK) else None), (target or DEFAULT_TARGET)
 
 
-def _send_ping(message: str) -> bool:
-    hermes, target = _resolve_hermes()
+def _send_ping(message: str, *, deadline_mono: float) -> bool:
+    rem = deadline_mono - time.monotonic()
+    if rem <= 0.5:
+        print(f"checks.d: pass budget exhausted; deferred ping: {_sanitize(message, 160)}", file=sys.stderr)
+        return False
+    hermes, target = _resolve_hermes(min(5.0, rem))
     if not hermes:
         print(f"checks.d: hermes binary unavailable; skipped ping: {_sanitize(message, 160)}", file=sys.stderr)
+        return False
+    rem = deadline_mono - time.monotonic()
+    if rem <= 0.5:
+        print(f"checks.d: pass budget exhausted; deferred ping: {_sanitize(message, 160)}", file=sys.stderr)
         return False
     try:
         r = subprocess.run(
@@ -417,45 +503,64 @@ def _send_ping(message: str) -> bool:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=20,
+            timeout=min(20.0, rem),
         )
         return r.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
 
-def _terminate_pgrp(proc: subprocess.Popen[bytes]) -> None:
+def _pgrp_alive(pgid: int) -> bool:
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _terminate_pgrp(proc: subprocess.Popen[bytes]) -> None:
+    """Terminate the entire process group, waiting until ALL group members exit or SIGKILLing survivors."""
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
     except OSError:
         try:
             proc.terminate()
         except OSError:
+            pass
+
+    grace_end = time.monotonic() + TERM_GRACE_SECS
+    while time.monotonic() < grace_end:
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=min(0.05, max(0.01, grace_end - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.poll() is not None and not _pgrp_alive(pgid):
             return
+        time.sleep(0.05)
+
+    # Leader or surviving children are still alive in the process group -> SIGKILL the whole group.
     try:
-        proc.wait(timeout=TERM_GRACE_SECS)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.killpg(pgid, signal.SIGKILL)
     except OSError:
         try:
             proc.kill()
         except OSError:
             pass
-    try:
-        proc.wait(timeout=TERM_GRACE_SECS)
-    except subprocess.TimeoutExpired:
-        pass
 
-
-def _read_bounded_file(fobj, limit: int) -> str:
-    fobj.seek(0)
-    raw = fobj.read(limit + 1)
-    truncated = len(raw) > limit
-    text = raw[:limit].decode("utf-8", errors="replace")
-    return text + (" [truncated]" if truncated else "")
+    reap_end = time.monotonic() + KILL_REAP_SECS
+    while time.monotonic() < reap_end:
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=min(0.05, max(0.01, reap_end - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.poll() is not None and not _pgrp_alive(pgid):
+            return
+        time.sleep(0.05)
 
 
 def _run_one_script(
@@ -465,19 +570,20 @@ def _run_one_script(
     timeout: float,
     scheduled: bool,
 ) -> tuple[bool, str, str]:
-    """Execute one validated drop-in script with bounded timeout and output.
+    """Execute one validated drop-in script with live bounded output capture and full pgrp teardown.
 
-    Returns (ok, status_label, detail).
+    Returns (ok, status_label, bounded_output_excerpt).
     """
     assert entry.resolved is not None
-    # Re-verify target permissions right before exec to narrow any race window.
     target = Path(entry.resolved)
     anc_err = _verify_ancestors_trusted(target)
     if anc_err is not None:
         return False, "skipped", anc_err
-    file_err = _verify_target_file(target)
-    if file_err is not None:
-        return False, "skipped", file_err
+    tfd, tst, file_err = _open_verified_target(target)
+    if file_err is not None or tfd is None or tst is None:
+        if tfd is not None:
+            os.close(tfd)
+        return False, "skipped", file_err or "invalid target"
 
     env = dict(os.environ)
     env["FLEET_WATCH_STATE_DIR"] = str(state_dir)
@@ -485,42 +591,101 @@ def _run_one_script(
     env["FLEET_WATCH_DRY_RUN"] = "0"
     env["FLEET_WATCH_SCHEDULED"] = "1" if scheduled else "0"
 
-    with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
-        try:
-            proc = subprocess.Popen(
-                [entry.resolved],
-                stdin=subprocess.DEVNULL,
-                stdout=out_f,
-                stderr=err_f,
-                env=env,
-                start_new_session=True,
-                close_fds=True,
-            )
-        except OSError as exc:
-            return False, "exec-error", _sanitize(str(exc), 120)
+    try:
+        # Confirm pathname still refers to the exact pinned inode right before spawn.
+        lst = os.lstat(entry.resolved)
+        if lst.st_dev != tst.st_dev or lst.st_ino != tst.st_ino:
+            return False, "skipped", "target changed before exec"
+        proc = subprocess.Popen(
+            [entry.resolved],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError as exc:
+        return False, "exec-error", _sanitize(str(exc), 120)
+    finally:
+        os.close(tfd)
 
-        try:
-            rc = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
+    assert proc.stdout is not None and proc.stderr is not None
+    out_fd = proc.stdout.fileno()
+    err_fd = proc.stderr.fileno()
+    os.set_blocking(out_fd, False)
+    os.set_blocking(err_fd, False)
+
+    out_buf = bytearray()
+    err_buf = bytearray()
+    open_fds = {out_fd: out_buf, err_fd: err_buf}
+    deadline = time.monotonic() + timeout
+    timed_out = False
+
+    try:
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                timed_out = True
+                break
+            if open_fds:
+                ready, _, _ = select.select(list(open_fds.keys()), [], [], min(0.1, rem))
+                for fd in ready:
+                    try:
+                        chunk = os.read(fd, 8192)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        open_fds.pop(fd, None)
+                    else:
+                        buf = open_fds[fd]
+                        if len(buf) < MAX_OUTPUT_BYTES:
+                            take = MAX_OUTPUT_BYTES - len(buf)
+                            buf.extend(chunk[:take])
+            if proc.poll() is not None and not open_fds:
+                break
+            if not open_fds and proc.poll() is None:
+                try:
+                    proc.wait(timeout=min(0.1, max(0.01, deadline - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    pass
+    finally:
+        if timed_out:
             _terminate_pgrp(proc)
-            return False, "timeout", f"timed out after {timeout:g}s"
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        try:
+            proc.stderr.close()
+        except OSError:
+            pass
 
-        if rc == 0:
-            return True, "ok", ""
-        err_txt = _read_bounded_file(err_f, MAX_OUTPUT_BYTES).strip()
-        out_txt = _read_bounded_file(out_f, MAX_OUTPUT_BYTES).strip()
-        first_line = (err_txt or out_txt).splitlines()[:1]
-        detail = _sanitize(first_line[0], 120) if first_line else ""
-        return False, f"exit {rc}", detail
+    if timed_out:
+        return False, "timeout", f"timed out after {timeout:g}s"
+
+    rc = proc.poll()
+    if rc == 0:
+        return True, "ok", ""
+    err_txt = err_buf.decode("utf-8", errors="replace").strip()
+    out_txt = out_buf.decode("utf-8", errors="replace").strip()
+    first_line = (err_txt or out_txt).splitlines()[:1]
+    detail = _sanitize(first_line[0], 120) if first_line else ""
+    return False, f"exit {rc}", detail
 
 
 def cmd_ls(state_dir: Path) -> int:
-    entries, fatal = discover_checks(state_dir)
+    state_fd, resolved, entries, fatal = discover_checks_anchored(state_dir)
+    if state_fd is not None:
+        os.close(state_fd)
     if fatal is not None:
         print(f"checks.d: error: {fatal}", file=sys.stderr)
         return 1
     if not entries:
-        print(f"checks.d: none in {state_dir / 'checks.d'}")
+        loc = (resolved / "checks.d") if resolved else (state_dir / "checks.d")
+        print(f"checks.d: none in {loc}")
         return 0
     for e in entries:
         if e.valid:
@@ -535,18 +700,24 @@ def cmd_run(
     *,
     dry_run: bool,
     scheduled: bool,
+    show_output: bool,
     script_timeout: float,
     total_timeout: float,
     fail_after: int,
 ) -> int:
-    entries, fatal = discover_checks(state_dir)
+    state_fd, resolved_state, entries, fatal = discover_checks_anchored(state_dir)
     if fatal is not None:
+        if state_fd is not None:
+            os.close(state_fd)
         print(f"checks.d: error: {fatal}", file=sys.stderr)
         return 1
-    if not entries:
+    if state_fd is None or resolved_state is None or not entries:
+        if state_fd is not None:
+            os.close(state_fd)
         return 0
 
     if dry_run:
+        os.close(state_fd)
         for e in entries:
             if e.valid:
                 print(f"would-run\t{e.name}\t{e.resolved}\ttimeout={script_timeout:g}s")
@@ -554,67 +725,84 @@ def cmd_run(
                 print(f"skip\t{e.name}\t{e.reason}", file=sys.stderr)
         return 0
 
-    lock_fd, lock_err = _acquire_lock(state_dir, nonblocking=scheduled)
-    if lock_err == "locked":
-        return 0
-    if lock_err is not None or lock_fd is None:
-        print(f"checks.d: error: {lock_err}", file=sys.stderr)
-        return 1
-
     try:
-        state_path = state_dir / "checks-d-state.json"
-        state = _load_state(state_path)
-        valid_names = {e.name for e in entries if e.valid}
-        # Prune state for removed scripts so stale entries do not accumulate forever.
-        state = {k: v for k, v in state.items() if k in valid_names}
+        lock_fd, lock_err = _acquire_lock(state_fd, nonblocking=scheduled)
+        if lock_err == "locked":
+            return 0
+        if lock_err is not None or lock_fd is None:
+            print(f"checks.d: error: {lock_err}", file=sys.stderr)
+            return 1
 
-        pass_deadline = time.monotonic() + total_timeout
-        had_failure = False
-
-        for e in entries:
-            if not e.valid:
-                print(f"checks.d: skip {e.name}: {e.reason}", file=sys.stderr)
-                continue
-            rem = pass_deadline - time.monotonic()
-            if rem <= 0:
-                print(
-                    f"checks.d: total pass budget ({total_timeout:g}s) exhausted before {e.name}",
-                    file=sys.stderr,
-                )
-                had_failure = True
-                break
-            per_timeout = min(script_timeout, rem)
-            ok, status_label, detail = _run_one_script(
-                e,
-                state_dir=state_dir,
-                timeout=per_timeout,
-                scheduled=scheduled,
-            )
-            rec = state.setdefault(e.name, {"failures": 0, "alerted": False})
-            if ok:
-                was_alerted = bool(rec.get("alerted"))
-                rec["failures"] = 0
-                if was_alerted:
-                    if _send_ping(f"checks.d: {e.name} recovered"):
-                        rec["alerted"] = False
-                if not scheduled:
-                    print(f"ok\t{e.name}")
-            else:
-                had_failure = True
-                rec["failures"] = int(rec.get("failures", 0)) + 1
-                msg_line = f"checks.d: {e.name} {status_label}" + (f": {detail}" if detail else "")
-                print(msg_line, file=sys.stderr)
-                if rec["failures"] >= fail_after and not rec.get("alerted"):
-                    if _send_ping(f"checks.d: {e.name} failed {rec['failures']}x ({status_label})"):
-                        rec["alerted"] = True
-
-        _save_state(state_path, state)
-        return 1 if had_failure else 0
-    finally:
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            state, load_err = _load_state(state_fd)
+            if load_err is not None:
+                print(f"checks.d: warning: {load_err}; starting fresh state", file=sys.stderr)
+            valid_names = {e.name for e in entries if e.valid}
+            state = {k: v for k, v in state.items() if k in valid_names}
+
+            pass_deadline = time.monotonic() + total_timeout
+            had_failure = False
+            pending_pings: list[tuple[str, str, str]] = []  # (script_name, kind, message)
+
+            for e in entries:
+                if not e.valid:
+                    print(f"checks.d: skip {e.name}: {e.reason}", file=sys.stderr)
+                    continue
+                rem = pass_deadline - time.monotonic()
+                if rem <= 0:
+                    print(
+                        f"checks.d: total pass budget ({total_timeout:g}s) exhausted before {e.name}",
+                        file=sys.stderr,
+                    )
+                    had_failure = True
+                    break
+                per_timeout = min(script_timeout, rem)
+                ok, status_label, detail = _run_one_script(
+                    e,
+                    state_dir=resolved_state,
+                    timeout=per_timeout,
+                    scheduled=scheduled,
+                )
+                rec = state.setdefault(e.name, {"failures": 0, "alerted": False})
+                if ok:
+                    was_alerted = bool(rec.get("alerted"))
+                    rec["failures"] = 0
+                    if was_alerted:
+                        pending_pings.append((e.name, "recover", f"checks.d: {e.name} recovered"))
+                    if not scheduled:
+                        print(f"ok\t{e.name}")
+                else:
+                    had_failure = True
+                    rec["failures"] = int(rec.get("failures", 0)) + 1
+                    # Scheduled/default diagnostics never emit raw script output (rule 3).
+                    if show_output and not scheduled and detail:
+                        print(f"checks.d: {e.name} {status_label}: {detail}", file=sys.stderr)
+                    else:
+                        print(f"checks.d: {e.name} {status_label}", file=sys.stderr)
+                    if rec["failures"] >= fail_after and not rec.get("alerted"):
+                        pending_pings.append(
+                            (e.name, "alert", f"checks.d: {e.name} failed {rec['failures']}x ({status_label})")
+                        )
+
+            # Deliver queued pings within the same total pass deadline so notifications never starve checks.
+            for script_name, kind, msg in pending_pings:
+                if _send_ping(msg, deadline_mono=pass_deadline):
+                    rec = state.get(script_name)
+                    if rec is not None:
+                        rec["alerted"] = (kind == "alert")
+
+            save_err = _save_state(state_fd, state)
+            if save_err is not None:
+                print(f"checks.d: error: {save_err}", file=sys.stderr)
+                return 1
+            return 1 if had_failure else 0
         finally:
-            os.close(lock_fd)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+    finally:
+        os.close(state_fd)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -628,6 +816,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("ls", help="List checks.d drop-in scripts and validation status")
     p_run = sub.add_parser("run", help="Run valid executable drop-in scripts")
     p_run.add_argument("--dry-run", action="store_true", help="Validate and print execution plan without running scripts")
+    p_run.add_argument("--show-output", action="store_true", help="Include sanitized first line of failed script output on stderr (manual run only)")
     p_run.add_argument("--timeout", type=float, default=None, help="Per-script timeout in seconds (1..300)")
     p_run.add_argument("--total-timeout", type=float, default=None, help="Total pass timeout in seconds (1..600)")
 
@@ -643,6 +832,7 @@ def main(argv: list[str] | None = None) -> int:
             state_dir,
             dry_run=False,
             scheduled=True,
+            show_output=False,
             script_timeout=script_timeout,
             total_timeout=total_timeout,
             fail_after=fail_after,
@@ -664,6 +854,7 @@ def main(argv: list[str] | None = None) -> int:
             state_dir,
             dry_run=args.dry_run,
             scheduled=args.scheduled,
+            show_output=bool(args.show_output and not args.scheduled),
             script_timeout=script_timeout,
             total_timeout=total_timeout,
             fail_after=fail_after,
