@@ -3,6 +3,36 @@
 let
   cfg = config.services.ade-nats;
   publicConfig = (pkgs.formats.json { }).generate "ade-nats-public.json" config.services.nats.settings;
+  waitForTailnetAddress = pkgs.writeText "ade-nats-wait-for-tailnet-address.py" ''
+    import errno
+    import fcntl
+    import socket
+    import struct
+    import sys
+    import time
+
+    # SIOCGIFADDR reads the interface's primary IPv4 via AF_INET, which the
+    # NATS service already allows. ip address would require AF_NETLINK.
+    request = struct.pack("16s24x", b"tailscale0")
+    expected = socket.inet_aton(sys.argv[1])
+    deadline = time.monotonic() + 30
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        while True:
+            try:
+                result = fcntl.ioctl(sock, 0x8915, request)
+            except OSError as exc:
+                if exc.errno not in (errno.ENODEV, errno.EADDRNOTAVAIL):
+                    raise
+            else:
+                # struct ifreq: 16-byte name, then sockaddr_in with sin_addr
+                # after the two-byte address family and two-byte port.
+                if result[20:24] == expected:
+                    sys.exit(0)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                sys.exit("ADE NATS bind address is still missing on tailscale0 after 30 seconds")
+            time.sleep(min(1, remaining))
+  '';
   start = pkgs.writeShellScript "ade-nats-start" ''
     set -eu
     umask 077
@@ -75,6 +105,7 @@ in
       };
       restartTriggers = [ publicConfig ];
       serviceConfig = {
+        ExecStartPre = [ "${pkgs.python3}/bin/python3 ${waitForTailnetAddress} ${cfg.listenAddress}" ];
         ExecStart = lib.mkForce start;
         LoadCredential = [ "nats-auth.json:${cfg.authFile}" ];
         RuntimeDirectory = "ade-nats";

@@ -24,12 +24,10 @@ pkgs.testers.runNixOSTest {
 
     start_all()
     machine.wait_for_unit("tailscaled.service")
-    machine.succeed("ip link add tailscale0 type dummy")
-    machine.succeed("ip addr add 100.64.0.1/32 dev tailscale0")
-    machine.succeed("ip link set tailscale0 up")
 
     with subtest("missing runtime authentication fails closed"):
         machine.fail("systemctl is-active --quiet nats.service")
+        machine.succeed("systemctl stop nats.service")
 
     # Deliberately public fixture, not a deployment credential.
     token = "ade-test-fixture-not-a-secret-0123456789"
@@ -37,9 +35,29 @@ pkgs.testers.runNixOSTest {
     machine.succeed("install -d -m 0700 /etc/credstore")
     machine.succeed("printf %s " + shlex.quote(auth) + " > /etc/credstore/ade-nats-auth.json")
     machine.succeed("chmod 0400 /etc/credstore/ade-nats-auth.json")
-    machine.succeed("systemctl restart nats.service")
-    machine.wait_for_unit("nats.service")
-    machine.wait_until_succeeds("curl --fail --silent http://127.0.0.1:8222/healthz")
+
+    with subtest("missing tailnet address times out and retries"):
+        machine.succeed("systemctl reset-failed nats.service")
+        machine.succeed("systemctl start --no-block nats.service")
+        machine.wait_until_succeeds(
+            "journalctl -u nats.service --no-pager | "
+            "grep -F 'ADE NATS bind address is still missing on tailscale0 after 30 seconds'",
+            timeout=45,
+        )
+        machine.wait_until_succeeds("test $(systemctl show -p NRestarts --value nats.service) -ge 1", timeout=15)
+
+    with subtest("retry waits for the delayed address before starting NATS"):
+        machine.wait_until_succeeds("test $(systemctl show -p SubState --value nats.service) = start-pre")
+        machine.fail("curl --fail --silent http://127.0.0.1:8222/healthz")
+        machine.succeed("ip link add tailscale0 type dummy")
+        machine.succeed("ip link set tailscale0 up")
+        machine.succeed("ip addr add 100.64.0.1/32 dev tailscale0")
+        machine.wait_for_unit("nats.service")
+        machine.wait_until_succeeds("curl --fail --silent http://127.0.0.1:8222/healthz")
+        machine.succeed("test $(systemctl show -p NRestarts --value nats.service) -eq 1")
+        families = machine.succeed("systemctl show -p RestrictAddressFamilies --value nats.service")
+        assert set(families.split()) == {"AF_INET", "AF_INET6"}, families
+
     cli = "nats --server=nats://100.64.0.1:4222 --token=" + token
 
     with subtest("only the tailnet address accepts clients"):
