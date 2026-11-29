@@ -55,6 +55,8 @@ pkgs.testers.runNixOSTest {
         machine.wait_for_unit("nats.service")
         machine.wait_until_succeeds("curl --fail --silent http://127.0.0.1:8222/healthz")
         machine.succeed("test $(systemctl show -p NRestarts --value nats.service) -eq 1")
+        families = machine.succeed("systemctl show -p RestrictAddressFamilies --value nats.service")
+        assert set(families.split()) == {"AF_INET", "AF_INET6"}, families
 
     cli = "nats --server=nats://100.64.0.1:4222 --token=" + token
 
