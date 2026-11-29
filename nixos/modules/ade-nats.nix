@@ -3,6 +3,19 @@
 let
   cfg = config.services.ade-nats;
   publicConfig = (pkgs.formats.json { }).generate "ade-nats-public.json" config.services.nats.settings;
+  waitForTailnetAddress = pkgs.writeShellScript "ade-nats-wait-for-tailnet-address" ''
+    set -o pipefail
+    for attempt in {1..30}; do
+      if ${pkgs.iproute2}/bin/ip -j -4 address show dev tailscale0 2>/dev/null |
+        ${pkgs.jq}/bin/jq -e --arg address ${lib.escapeShellArg cfg.listenAddress} \
+          'any(.[].addr_info[]; .local == $address)' >/dev/null; then
+        exit 0
+      fi
+      ${pkgs.coreutils}/bin/sleep 1
+    done
+    echo 'ADE NATS bind address is still missing on tailscale0 after 30 seconds' >&2
+    exit 1
+  '';
   start = pkgs.writeShellScript "ade-nats-start" ''
     set -eu
     umask 077
@@ -75,6 +88,7 @@ in
       };
       restartTriggers = [ publicConfig ];
       serviceConfig = {
+        ExecStartPre = [ waitForTailnetAddress ];
         ExecStart = lib.mkForce start;
         LoadCredential = [ "nats-auth.json:${cfg.authFile}" ];
         RuntimeDirectory = "ade-nats";
