@@ -344,13 +344,13 @@ def test_repeated_budget_exhaustion_still_delivers_deferred_alert(tmp_path: Path
         "HERMES_PING_TARGET": "telegram:test",
         "FLEET_WATCH_CHECKS_D_FAIL_AFTER": "1",
     }
-    # Pass 1: total-timeout 1s exhausted by hanging script -> stays bounded by pass deadline and defers alert.
+    # Pass 1: total-timeout 1s exhausted by hanging script -> stays strictly bounded near pass deadline.
     t0 = time.monotonic()
     r1 = _run(["--state-dir", str(state_dir), "run", "--timeout", "1", "--total-timeout", "1"], env=env)
     elapsed1 = time.monotonic() - t0
     assert r1.returncode == 1
     assert "10-hang.sh timeout" in r1.stderr
-    assert elapsed1 < 2.0, f"1s total-timeout pass overran teardown bound ({elapsed1:.2f}s)"
+    assert elapsed1 < 1.5, f"1s total-timeout pass overran teardown bound ({elapsed1:.2f}s)"
 
     # Pass 2: even though 10-hang.sh times out again, deferred alert is flushed at pass start within budget.
     r2 = _run(["--state-dir", str(state_dir), "run", "--timeout", "1", "--total-timeout", "2"], env=env)

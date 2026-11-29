@@ -677,7 +677,7 @@ def _pgrp_alive(pgid: int) -> bool:
 
 
 def _terminate_pgrp(proc: subprocess.Popen[bytes], *, hard_deadline: float | None = None) -> None:
-    """Terminate the entire process group, capping grace/reap waits inside hard_deadline while guaranteeing SIGKILL."""
+    """Terminate the entire process group, strictly clamping all waits inside hard_deadline while guaranteeing SIGKILL."""
     pgid = proc.pid
     try:
         os.killpg(pgid, signal.SIGTERM)
@@ -693,16 +693,24 @@ def _terminate_pgrp(proc: subprocess.Popen[bytes], *, hard_deadline: float | Non
         rem_total = max(0.0, hard_deadline - now)
         grace_cap = min(grace_cap, rem_total * 0.6)
     grace_end = now + grace_cap
-    while time.monotonic() < grace_end:
+    while True:
+        rem_w = grace_end - time.monotonic()
+        if rem_w <= 0.0:
+            break
         if proc.poll() is None:
             try:
-                proc.wait(timeout=min(0.05, max(0.01, grace_end - time.monotonic())))
+                proc.wait(timeout=min(0.05, rem_w))
             except subprocess.TimeoutExpired:
                 pass
         if proc.poll() is not None and not _pgrp_alive(pgid):
             return
-        time.sleep(0.02)
+        rem_s = grace_end - time.monotonic()
+        if rem_s > 0.0:
+            time.sleep(min(0.02, rem_s))
 
+    # Unconditionally escalate to SIGKILL if leader or any group member still survives.
+    if proc.poll() is not None and not _pgrp_alive(pgid):
+        return
     try:
         os.killpg(pgid, signal.SIGKILL)
     except OSError:
@@ -714,17 +722,22 @@ def _terminate_pgrp(proc: subprocess.Popen[bytes], *, hard_deadline: float | Non
     now2 = time.monotonic()
     reap_cap = KILL_REAP_SECS
     if hard_deadline is not None:
-        reap_cap = min(reap_cap, max(0.05, hard_deadline - now2))
+        reap_cap = min(reap_cap, max(0.0, hard_deadline - now2))
     reap_end = now2 + reap_cap
-    while time.monotonic() < reap_end:
+    while True:
+        rem_r = reap_end - time.monotonic()
+        if rem_r <= 0.0:
+            break
         if proc.poll() is None:
             try:
-                proc.wait(timeout=min(0.05, max(0.01, reap_end - time.monotonic())))
+                proc.wait(timeout=min(0.05, rem_r))
             except subprocess.TimeoutExpired:
                 pass
         if proc.poll() is not None and not _pgrp_alive(pgid):
             return
-        time.sleep(0.02)
+        rem_s = reap_end - time.monotonic()
+        if rem_s > 0.0:
+            time.sleep(min(0.02, rem_s))
 
 
 def _run_one_script(
@@ -953,9 +966,9 @@ def cmd_run(
                     )
                     had_failure = True
                     break
-                # Always reserve proportional teardown headroom inside pass_deadline even on short passes.
+                # Always reserve proportional teardown headroom inside pass_deadline without cutting into it.
                 teardown_headroom = min(TEARDOWN_RESERVE_SECS, rem * 0.4)
-                exec_budget = min(script_timeout, max(0.1, rem - teardown_headroom))
+                exec_budget = min(script_timeout, rem - teardown_headroom)
                 exec_deadline = now + exec_budget
                 ok, status_label, detail = _run_one_script(
                     e,
