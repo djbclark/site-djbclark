@@ -67,6 +67,15 @@ def _setup_state(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def test_missing_checks_d_is_noop(tmp_path: Path):
+    # Missing explicit state root itself must also be a quiet no-op (not a fatal error).
+    missing_state = tmp_path / "does-not-exist" / "nested"
+    r_missing = _run(["--state-dir", str(missing_state), "--scheduled"])
+    assert r_missing.returncode == 0, r_missing.stderr
+    assert r_missing.stdout == ""
+    r_missing_ls = _run(["--state-dir", str(missing_state), "ls"])
+    assert r_missing_ls.returncode == 0
+    assert "none" in r_missing_ls.stdout
+
     state_dir = tmp_path / "state"
     state_dir.mkdir(mode=0o700)
     r_run = _run(["--state-dir", str(state_dir), "--scheduled"])
@@ -167,11 +176,17 @@ def test_rejects_unsafe_dir_lock_and_entries(tmp_path: Path):
     assert r_sym_dir.returncode == 1
     assert "not a real directory" in r_sym_dir.stderr
 
-    # State dir reached via symlink inside a writable parent must fail closed.
+    # State dir reached via a writable parent must fail closed on the writable hop.
     (writable_dir / "link-state").symlink_to(state_dir)
     r_sym_state = _run(["--state-dir", str(writable_dir / "link-state"), "run"])
     assert r_sym_state.returncode == 1
-    assert "symlink not allowed" in r_sym_state.stderr
+    assert "group/world writable" in r_sym_state.stderr
+
+    # Terminal symlink state dir even inside a trusted parent must fail closed.
+    (tmp_path / "direct-link-state").symlink_to(state_dir)
+    r_direct_sym = _run(["--state-dir", str(tmp_path / "direct-link-state"), "run"])
+    assert r_direct_sym.returncode == 1
+    assert "symlink not allowed" in r_direct_sym.stderr
 
 
 def test_failure_isolation_no_raw_output_in_scheduled_log_and_recovery(tmp_path: Path):
@@ -316,3 +331,28 @@ def test_corrupt_state_surfaces_warning_and_scheduled_skips_when_locked(tmp_path
             assert not marker.exists()
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def test_repeated_budget_exhaustion_still_delivers_deferred_alert(tmp_path: Path):
+    """P2 regression: a script that exhausts --total-timeout every pass still delivers its alert on the next pass."""
+    state_dir, checks_dir = _setup_state(tmp_path)
+    hermes_bin, hermes_log = _make_fake_hermes(tmp_path)
+    _make_script(checks_dir / "10-hang.sh", "sleep 30", mode=0o700)
+
+    env = {
+        "HERMES_BIN": str(hermes_bin),
+        "HERMES_PING_TARGET": "telegram:test",
+        "FLEET_WATCH_CHECKS_D_FAIL_AFTER": "1",
+    }
+    # Pass 1: total-timeout 1s exhausted by hanging script -> records failure, defers ping if out of budget.
+    r1 = _run(["--state-dir", str(state_dir), "run", "--timeout", "1", "--total-timeout", "1"], env=env)
+    assert r1.returncode == 1
+    assert "10-hang.sh timeout" in r1.stderr
+
+    # Pass 2: even though 10-hang.sh times out again, deferred alert is flushed at pass start within budget.
+    r2 = _run(["--state-dir", str(state_dir), "run", "--timeout", "1", "--total-timeout", "2"], env=env)
+    assert r2.returncode == 1
+    assert hermes_log.exists(), "expected deferred alert ping to be delivered across passes"
+    pings = hermes_log.read_text(encoding="utf-8").splitlines()
+    assert len(pings) == 1
+    assert "checks.d: 10-hang.sh failed 1x (timeout)" in pings[0]
