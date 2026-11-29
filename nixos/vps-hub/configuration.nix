@@ -241,7 +241,7 @@
 
   # Paseo (github.com/getpaseo/paseo), the agent workspace and the only interface to the agents
   # (djbclark, 2026-10-25). It runs as djbclark, so its agents use the logins in /home/djbclark
-  # (docs/agents-vps-primary.md, "Logins"); state in /home/djbclark/.paseo. Tailnet
+  # (docs/paseo.md); state in /home/djbclark/.paseo. Tailnet
   # 7263 serves the web UI, the apps and the CLI. No password and no relay: the tailnet is the only
   # boundary, and it must never be funnelled. Built by Forgejo CI (forgejo.mit.edu/djbclark/paseo-nix).
   # docs/paseo.md.
