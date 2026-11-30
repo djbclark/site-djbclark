@@ -31,11 +31,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795212317,
-        "narHash": "sha256-/23GvkqXPbaVl+D1Iyp1+zscmrq+Ayy/+xlE7B9kZVQ=",
+        "lastModified": 1795980477,
+        "narHash": "sha256-hHEu1xdD7KrpOmTJti/JtSn+BLq4LOP25JDf45k/F2s=",
         "owner": "djbclark",
         "repo": "bot-briefs",
-        "rev": "7a9b242ca684ef527f60199cbb8fcc0e83cf3602",
+        "rev": "a1c133424538d867d3e7ca847a0c62f92689b4ff",
         "type": "github"
       },
       "original": {
@@ -104,11 +104,11 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1795258312,
-        "narHash": "sha256-IEuDsf80ubivfpidbRsIm30HVo7PZIdZt1stRsbaY4Y=",
+        "lastModified": 1795963614,
+        "narHash": "sha256-n1a5xx+EsopmJXtW7iCKm/ZdWxndx4FJT8ZFpGbvkXo=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "94c3211b0ee8ba969a3f12eb4aff8ba0f72971dd",
+        "rev": "9aa1957a97793db1ac0df0b9f6a9d1da286a24f9",
         "type": "github"
       },
       "original": {
@@ -156,11 +156,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795961366,
-        "narHash": "sha256-yQVubtepRK+vkXsZR6TUfMUhp7FfaoK3x9pCpxGjIkY=",
+        "lastModified": 1795995303,
+        "narHash": "sha256-WgNNVopvJot8rHSUAPc5ExmJC/9GLrdkF5NYX/PiDjY=",
         "owner": "frdminc",
         "repo": "sudo-secretspec",
-        "rev": "dcb305db78b8c15fa48187e1d778bc80cf4fb074",
+        "rev": "d8de4b3a4a1cbb93a29885ec5b3380a98cc7d5c1",
         "type": "github"
       },
       "original": {
