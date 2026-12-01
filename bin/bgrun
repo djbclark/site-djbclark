@@ -1162,7 +1162,8 @@ if [ "$xcode" = 1 ]; then
   is_test=1
   has_jobs=0
   for a in "$@"; do
-    case "$a" in -jobs|-jobs=*) has_jobs=1 ;; esac
+    # -create-xcframework packages binaries and rejects -jobs (2026-12-01).
+    case "$a" in -jobs|-jobs=*|-create-xcframework) has_jobs=1 ;; esac
   done
   [ "$has_jobs" = 1 ] || set -- "$@" -jobs "${BG_CPUS:-3}"
 fi

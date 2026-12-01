@@ -33,7 +33,8 @@ if [ -z "${BG_SHIM:-}" ] && [ -x "$bg" ]; then
       heavy=1
       for a in "$@"; do
         case "$a" in
-          -version|-help|-usage|-showsdks|-list|-showBuildSettings|-showdestinations) heavy=0; break ;;
+          # -create-xcframework only packages existing binaries and rejects -jobs (2026-12-01).
+          -version|-help|-usage|-showsdks|-list|-showBuildSettings|-showdestinations|-create-xcframework) heavy=0; break ;;
         esac
       done
       ;;
