@@ -2,7 +2,7 @@
 
 `~` is no git repo; `~/AGENTS.md`, `~/CLAUDE.md` point here (`site-public-djbclark`).
 
-Editors: Claude Opus 5.5+, newest Codex Astra, Gemini Neon (else Argon) only, here and `cursor/home-agents.mdc`, item-11 fixes too; others: native `paseo run` (`skills/model-routing`). Required agent unavailable → any capable one. Quota tight: wait/ask; no other Anthropic route.
+Editors: Claude Opus 5.5+, newest Codex Astra, Gemini Neon (else Carbon) only, here and `cursor/home-agents.mdc`, item-11 fixes too; others: native `paseo run` (`skills/model-routing`). Required agent unavailable → any capable one. Quota tight: wait/ask; no other Anthropic route.
 Both load each session: under 200 lines, 14,000 bytes; target ≤13,000, prune at most weekly ([[reference_instruction_file_size]]).
 Rule + pointer: details in the named `site-private-djbclark/memory/` file, else `reference_agent_rules_*.md`.
 Keep both files in step, unasked. Condense without losing active rules or `memory/*.md` pointers
