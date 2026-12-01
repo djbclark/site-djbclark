@@ -2,8 +2,9 @@
 """Pool health: alert when a ClinePass or OpenCode account stops working.
 
 A fleet-watch checks.d drop-in (djbclark, 2026-12-01: "alert me if any of the clinepass or opencode
-accounts stops working; I think I need to / will need to update debit cards on some of them"). No model,
-stdlib only, ~1 s (aiuse serves a cache).
+accounts stops working; I think I need to / will need to update debit cards on some of them"; widened the
+same day to every provider aiuse reports, since any of them can be a lapsed card). No model, stdlib only,
+~1 s (aiuse serves a cache).
 
 WHY IT IS STATEFUL. `aiuse` reports "exhausted" for two very different things: a quota you have spent
 and will get back (it carries `available_at`), and an account that has stopped working (it carries no
@@ -40,7 +41,9 @@ import subprocess
 import sys
 import time
 
-WATCHED = ("clinepass", "opencode-go")
+# Every provider aiuse reports is watched (widened 2026-12-01 at djbclark's word). Pools whose account
+# is not a card at all are still watched — a vanished pool is worth knowing about either way.
+IGNORE_PROVIDERS: tuple[str, ...] = ()
 AIUSE_TIMEOUT = 45
 STATE_DEFAULT = os.path.expanduser("~/.local/state/fleet-watch/pool-health.json")
 
@@ -105,8 +108,9 @@ def survey(report: dict) -> dict[str, dict]:
 def degradations(current: dict, previous: dict) -> list[tuple[str, str]]:
     """Only transitions and whole-provider losses. 'quota' is never a degradation."""
     found: list[tuple[str, str]] = []
+    watched = providers(current)
     for key, now in current.items():
-        if now["provider"] not in WATCHED:
+        if now["provider"] not in watched:
             continue
         was = (previous.get(key) or {}).get("usable")
         if now["usable"] == "broken" and was != "broken":
@@ -114,22 +118,39 @@ def degradations(current: dict, previous: dict) -> list[tuple[str, str]]:
             if not now["available_at"]:
                 detail += ", no reset time"
             found.append((key, f"stopped working ({detail})"))
-    for provider in WATCHED:
+    for provider in providers(current):
         now_pools = [v for v in current.values() if v["provider"] == provider]
         was_pools = [v for v in previous.values() if v.get("provider") == provider]
         if was_pools and not now_pools:
             found.append((provider, "vanished from the aiuse report entirely"))
-        elif now_pools and all(p["usable"] == "broken" for p in now_pools) and not all(
-            (previous.get(k) or {}).get("usable") == "broken"
-            for k, v in current.items() if v["provider"] == provider
-        ):
-            found.append((provider, "every account is broken"))
     return found
 
 
+def providers(current: dict) -> list[str]:
+    """Every provider in the report, minus the ignore list, sorted for stable output."""
+    return sorted({v["provider"] for v in current.values() if v["provider"]} - set(IGNORE_PROVIDERS))
+
+
 def summary(current: dict) -> str:
+    """One line: overall counts, the lowest usable headroom, then only the pools that are broken."""
+    every = [v for v in current.values() if v["provider"] in providers(current)]
+    usable = [p for p in every if p["usable"] == "usable"]
+    lowest = min((p["headroom"] for p in usable if p["headroom"] is not None), default=None)
+    line = f"{len(usable)}/{len(every)} pools usable"
+    if lowest is not None:
+        line += f" (lowest {lowest:.0f}%)"
+    broken = sorted(f"{p['provider']}/{p['account']}" for p in every if p["usable"] == "broken")
+    if broken:
+        shown = broken[:6]
+        line += "; broken: " + ", ".join(shown)
+        if len(broken) > len(shown):
+            line += f" (+{len(broken) - len(shown)} more)"
+    return line
+
+
+def summary_by_provider(current: dict) -> str:
     parts = []
-    for provider in WATCHED:
+    for provider in providers(current):
         pools = [v for v in current.values() if v["provider"] == provider]
         if not pools:
             parts.append(f"{provider}: none reported")
@@ -168,7 +189,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     current = survey(report)
-    found = degradations(current, previous)
+    baseline = not previous
+    found = [] if baseline else degradations(current, previous)
     line = summary(current)
 
     payload = {
@@ -177,10 +199,19 @@ def main(argv: list[str] | None = None) -> int:
         "summary": line,
         "degradations": [{"pool": k, "why": w} for k, w in found],
     }
+    if baseline:
+        payload["baseline"] = True
+        already_broken = sorted(
+            f"{v['provider']}/{v['account']}" for v in current.values() if v["usable"] == "broken"
+        )
+        payload["already_broken"] = already_broken
     if args.json:
         print(json.dumps(payload, indent=1))
     else:
         print(f"pool-health: {line}")
+        if baseline and payload.get("already_broken"):
+            print("pool-health: BASELINE — recording these as already broken, not alerting: "
+                  + ", ".join(payload["already_broken"][:8]))
         for key, why in found:
             print(f"pool-health: DEGRADED {key}: {why}")
 
