@@ -310,13 +310,59 @@ class TestAgyEncodingAndIngest(AgyTestCase):
         repeat = self.scan()
         self.assertEqual((first["failed"], first["gaps"]), (1, 1))
         self.assertEqual((repeat["failed"], repeat["gaps"]), (0, 0))
-        for error in (sqlite3.OperationalError("database is locked"), OSError("I/O")):
+        for error, new_gap in (
+            (sqlite3.OperationalError("database is locked"), 1),
+            (OSError("I/O"), 0),
+        ):
             with (
                 self.subTest(error=error),
                 mock.patch.object(adapter, "open_store_readonly", side_effect=error),
             ):
                 result = self.scan()
-                self.assertEqual((result["failed"], result["gaps"]), (1, 0))
+                self.assertEqual((result["failed"], result["gaps"]), (1, new_gap))
+
+    def test_historical_generic_gap_still_acknowledges_uncaptured_empty_db(
+        self,
+    ) -> None:
+        self.session.db_path.write_bytes(b"")
+        with mock.patch.object(s1, "now_iso", return_value="2026-11-03T05:49:45Z"):
+            self.store.record_gap(
+                adapter.PRODUCER, self.session.source_uri, adapter.DB_UNAVAILABLE
+            )
+        result = self.scan()
+        self.assertEqual((result["failed"], result["gaps"]), (0, 0))
+        self.assertEqual(self.store.stats()["gaps"], 1)
+
+    def test_transient_failure_does_not_acknowledge_empty_db_after_capture(
+        self,
+    ) -> None:
+        self.assertEqual(self.scan()["created"], 7)
+        with (
+            mock.patch.object(adapter, "sqlite_checkpoint_matches", return_value=False),
+            mock.patch.object(
+                adapter,
+                "open_store_readonly",
+                side_effect=sqlite3.OperationalError("locked"),
+            ),
+        ):
+            self.assertEqual(self.scan()["failed"], 1)
+        self.assertEqual(self.scan()["failed"], 0)
+        self.session.db_path.write_bytes(b"")
+        first, repeat = self.scan(), self.scan()
+        self.assertEqual((first["failed"], first["gaps"]), (1, 1))
+        self.assertEqual((repeat["failed"], repeat["gaps"]), (1, 0))
+
+    def test_empty_db_gap_does_not_acknowledge_schema_loss_after_capture(self) -> None:
+        db = self.session.db_path
+        db.write_bytes(b"")
+        self.assertEqual(self.scan()["failed"], 1)
+        self.create_db(db)
+        self.assertEqual(self.scan()["created"], 7)
+        with closing(sqlite3.connect(db)) as writer, writer:
+            writer.execute("DROP TABLE steps")
+        first, repeat = self.scan(), self.scan()
+        self.assertEqual((first["failed"], first["gaps"]), (1, 1))
+        self.assertEqual((repeat["failed"], repeat["gaps"]), (1, 0))
 
     def test_same_millisecond_db_wal_and_brain_changes_are_ingested(self) -> None:
         wal_path = self.roots["ide"] / f"{uuid.uuid4()}.db"

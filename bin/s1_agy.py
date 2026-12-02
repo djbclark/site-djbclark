@@ -69,6 +69,9 @@ ALLOWED_BRAIN_EXTENSIONS = frozenset(
     {".md", ".json", ".txt", ".py", ".toml", ".yaml", ".yml", ".sh"}
 )
 RACY_WINDOW_NS = 2_000_000_000
+DB_UNAVAILABLE = "conversation database unavailable, corrupt, or schema-incompatible; retry next scan"
+EMPTY_DB_SCHEMA = "empty conversation database has no schema; retry next scan"
+LEGACY_DB_GAP_CUTOFF = "2026-12-02T00:00:00Z"
 MAX_BRAIN_FILE_BYTES = 4 * 1024 * 1024
 MAX_PROTO_BYTES_PER_ROW = 1024 * 1024
 MAX_PROTO_DEPTH = 6
@@ -474,6 +477,16 @@ def _table_checkpoint_uri(session: Session, table: str) -> str:
     return f"{session.source_uri}#table={table}"
 
 
+def _has_table_checkpoint(store: EvidenceStore, session: Session) -> bool:
+    return (
+        store.db.execute(
+            "SELECT 1 FROM ingest_checkpoint WHERE producer=? AND source_uri LIKE ? LIMIT 1",
+            (PRODUCER, session.source_uri + "#table=%"),
+        ).fetchone()
+        is not None
+    )
+
+
 def _record_gap(
     store: EvidenceStore,
     uri: str,
@@ -773,8 +786,8 @@ def _as_int(value: Any) -> int:
         return 0
 
 
-class UnsupportedConversationSchema(sqlite3.DatabaseError):
-    """The source opened successfully but lacks the required table schema."""
+class EmptyConversationDatabase(sqlite3.DatabaseError):
+    """A zero-byte source successfully opened as a SQLite database without schema."""
 
 
 def _scan_database(
@@ -804,7 +817,9 @@ def _scan_database(
         }
         missing = [table for table in TABLES if table not in present]
         if missing:
-            raise UnsupportedConversationSchema("required Antigravity tables absent")
+            if path.stat(follow_symlinks=False).st_size == 0:
+                raise EmptyConversationDatabase
+            raise sqlite3.DatabaseError("required Antigravity tables absent")
         source_events = {
             str(row[0])
             for row in store.db.execute(
@@ -816,9 +831,7 @@ def _scan_database(
             columns = _column_names(con, table)
             pk_columns = _pk_names(con, table)
             if not columns or not pk_columns:
-                raise UnsupportedConversationSchema(
-                    f"unsupported {table} identity schema"
-                )
+                raise sqlite3.DatabaseError(f"unsupported {table} identity schema")
             table_uri = _table_checkpoint_uri(session, table)
             checkpoint = None if dry_run else store.checkpoint(PRODUCER, table_uri)
             previous: dict[str, Any] = {}
@@ -939,18 +952,42 @@ def _scan_database(
                 {"db": [scan_started_ns, stamp]},
             )
     except (sqlite3.Error, OSError) as exc:
-        new_gap = _record_gap(
-            store,
-            session.source_uri,
-            "conversation database unavailable, corrupt, or schema-incompatible; retry next scan",
-            dry_run=dry_run,
-        )
-        result["gaps"] += new_gap
-        result["failed"] = int(
-            bool(new_gap)
-            or dry_run
-            or not isinstance(exc, UnsupportedConversationSchema)
-        )
+        known_empty = False
+        reason = DB_UNAVAILABLE
+        if isinstance(exc, EmptyConversationDatabase):
+            reason = EMPTY_DB_SCHEMA
+            if not dry_run and not _has_table_checkpoint(store, session):
+                # Legacy reports used a generic reason. Only grandfather old gaps
+                # for sources whose database rows have never been captured.
+                captured = store.db.execute(
+                    "SELECT 1 FROM event WHERE producer=? AND source_uri=? "
+                    "AND event_type LIKE '%.row' LIMIT 1",
+                    (PRODUCER, session.source_uri),
+                ).fetchone()
+                known_empty = (
+                    captured is None
+                    and store.db.execute(
+                        "SELECT 1 FROM ingest_gap WHERE producer=? AND source_uri=? "
+                        "AND from_locator IS NULL AND to_locator IS NULL AND "
+                        "(reason=? OR (reason=? AND detected_at < ?)) LIMIT 1",
+                        (
+                            PRODUCER,
+                            session.source_uri,
+                            EMPTY_DB_SCHEMA,
+                            DB_UNAVAILABLE,
+                            LEGACY_DB_GAP_CUTOFF,
+                        ),
+                    ).fetchone()
+                    is not None
+                )
+        if not known_empty:
+            result["gaps"] += _record_gap(
+                store,
+                session.source_uri,
+                reason,
+                dry_run=dry_run,
+            )
+            result["failed"] = 1
     finally:
         if con is not None:
             con.close()
@@ -985,11 +1022,7 @@ def scan_session(
 
     if session.db_path is None:
         # ACP metadata-only sessions are legitimate unless this URI had prior rows.
-        prior = store.db.execute(
-            "SELECT 1 FROM ingest_checkpoint WHERE producer=? AND source_uri LIKE ? LIMIT 1",
-            (PRODUCER, session.source_uri + "#table=%"),
-        ).fetchone()
-        if prior:
+        if _has_table_checkpoint(store, session):
             missing_gap = _record_gap(
                 store,
                 session.source_uri,
