@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -36,6 +37,11 @@ SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 MAX_SEARCH_CHARS = 12_000
 MAX_WALK_NODES = 20_000
 MAX_WALK_DEPTH = 24
+HUB_UNAVAILABLE = (
+    "hub event database unavailable, corrupt, or schema-incompatible; retry next scan"
+)
+HUB_MISSING = "previously checkpointed hub event database is missing"
+LEGACY_HUB_GAP_CUTOFF = "2026-12-02T00:00:00Z"
 REQUIRED_HUB_COLUMNS = {
     "sequence",
     "event",
@@ -369,6 +375,34 @@ def _checkpoint_sequence(value: str | None) -> int:
         return 0
 
 
+def _hub_loss_locator(checkpoint: sqlite3.Row) -> str:
+    return (
+        f"checkpoint:{checkpoint['updated_at']}:{checkpoint['committed_locator']}:"
+        f"{checkpoint['source_fingerprint']}"
+    )
+
+
+def _has_hub_loss(store: EvidenceStore, uri: str, checkpoint: sqlite3.Row) -> bool:
+    return (
+        store.db.execute(
+            "SELECT 1 FROM ingest_gap WHERE producer=? AND source_uri=? "
+            "AND to_locator IS NULL AND ((reason=? AND from_locator=?) OR "
+            "(reason=? AND from_locator IS NULL AND detected_at > ? AND detected_at < ?)) "
+            "LIMIT 1",
+            (
+                PRODUCER,
+                uri,
+                HUB_MISSING,
+                _hub_loss_locator(checkpoint),
+                HUB_UNAVAILABLE,
+                checkpoint["updated_at"],
+                LEGACY_HUB_GAP_CUTOFF,
+            ),
+        ).fetchone()
+        is not None
+    )
+
+
 def ingest_hub_events(
     store: EvidenceStore,
     *,
@@ -389,8 +423,36 @@ def ingest_hub_events(
         "failed": 0,
         "unparsed": 0,
     }
+    checkpoint = store.checkpoint(PRODUCER, uri)
+    default_source = db_path is None and data_root == DATA_ROOT.expanduser()
     con: sqlite3.Connection | None = None
     try:
+        if default_source:
+            try:
+                data_root.lstat()
+            except FileNotFoundError:
+                if checkpoint is not None:
+                    if dry_run or not _has_hub_loss(store, uri, checkpoint):
+                        result["failed"] = 1
+                        if not dry_run:
+                            store.record_gap(
+                                PRODUCER,
+                                uri,
+                                HUB_MISSING,
+                                from_locator=_hub_loss_locator(checkpoint),
+                            )
+                            result["gaps"] = 1
+                    return result
+                # A historical gap alone does not establish prior use on this host.
+                if (
+                    store.db.execute(
+                        "SELECT 1 FROM event WHERE producer=? AND "
+                        "(source_uri=? OR source_uri LIKE 'cline://sessions/%') LIMIT 1",
+                        (PRODUCER, uri),
+                    ).fetchone()
+                    is None
+                ):
+                    return result
         con = _readonly_connection(source, data_root)
         table = con.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hub_events'"
@@ -403,7 +465,6 @@ def ingest_hub_events(
         if not REQUIRED_HUB_COLUMNS.issubset(columns):
             raise sqlite3.DatabaseError("hub_events schema unsupported")
         quoted = ",".join('"' + name.replace('"', '""') + '"' for name in columns)
-        checkpoint = store.checkpoint(PRODUCER, uri)
         last_sequence = (
             _checkpoint_sequence(checkpoint["committed_locator"]) if checkpoint else 0
         )
@@ -411,7 +472,7 @@ def ingest_hub_events(
             "SELECT MIN(sequence), MAX(sequence) FROM hub_events"
         ).fetchone()
         minimum = int(bounds[0]) if bounds and bounds[0] is not None else None
-        if checkpoint and minimum is not None and minimum > last_sequence + 1:
+        if last_sequence and minimum is not None and minimum > last_sequence + 1:
             result["gaps"] += _record_gap(
                 store,
                 uri,
@@ -425,7 +486,7 @@ def ingest_hub_events(
         if limit is not None:
             query += " LIMIT ?"
             params += (max(0, limit),)
-        previous = last_sequence if checkpoint else None
+        previous = last_sequence or None
         rows = con.execute(query, params)
         for row in rows:
             sequence = int(row["sequence"])
@@ -508,19 +569,30 @@ def ingest_hub_events(
                     confidence=1.0,
                 )
             previous = sequence
-        if not dry_run and previous is not None and previous > last_sequence:
-            store.set_checkpoint(
-                PRODUCER,
-                uri,
-                source_fingerprint=str(previous),
-                committed_locator=f"sequence:{previous}",
-                adapter_version=ADAPTER_VERSION,
+        if not dry_run:
+            recovered = (
+                default_source
+                and checkpoint is not None
+                and _has_hub_loss(store, uri, checkpoint)
             )
-    except (sqlite3.Error, OSError, PermissionError):
+            committed_sequence = last_sequence if previous is None else previous
+            if checkpoint is None or committed_sequence > last_sequence or recovered:
+                fingerprint = str(committed_sequence)
+                if recovered:
+                    # Re-arm the loss alert even when the sequence and timestamp did not advance.
+                    fingerprint = f"{fingerprint}:recovered:{uuid4().hex}"
+                store.set_checkpoint(
+                    PRODUCER,
+                    uri,
+                    source_fingerprint=fingerprint,
+                    committed_locator=f"sequence:{committed_sequence}",
+                    adapter_version=ADAPTER_VERSION,
+                )
+    except (sqlite3.Error, OSError):
         result["gaps"] += _record_gap(
             store,
             uri,
-            "hub event database unavailable, corrupt, or schema-incompatible; retry next scan",
+            HUB_UNAVAILABLE,
             dry_run=dry_run,
         )
         result["failed"] = 1

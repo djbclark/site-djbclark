@@ -69,6 +69,9 @@ ALLOWED_BRAIN_EXTENSIONS = frozenset(
     {".md", ".json", ".txt", ".py", ".toml", ".yaml", ".yml", ".sh"}
 )
 RACY_WINDOW_NS = 2_000_000_000
+DB_UNAVAILABLE = "conversation database unavailable, corrupt, or schema-incompatible; retry next scan"
+EMPTY_DB_SCHEMA = "empty conversation database has no schema; retry next scan"
+LEGACY_DB_GAP_CUTOFF = "2026-12-02T00:00:00Z"
 MAX_BRAIN_FILE_BYTES = 4 * 1024 * 1024
 MAX_PROTO_BYTES_PER_ROW = 1024 * 1024
 MAX_PROTO_DEPTH = 6
@@ -474,6 +477,16 @@ def _table_checkpoint_uri(session: Session, table: str) -> str:
     return f"{session.source_uri}#table={table}"
 
 
+def _has_table_checkpoint(store: EvidenceStore, session: Session) -> bool:
+    return (
+        store.db.execute(
+            "SELECT 1 FROM ingest_checkpoint WHERE producer=? AND source_uri LIKE ? LIMIT 1",
+            (PRODUCER, session.source_uri + "#table=%"),
+        ).fetchone()
+        is not None
+    )
+
+
 def _record_gap(
     store: EvidenceStore,
     uri: str,
@@ -541,16 +554,21 @@ def _put_event(
 
 
 def _ingest_metadata(
-    store: EvidenceStore, session: Session, *, batch: str, dry_run: bool
+    store: EvidenceStore,
+    session: Session,
+    *,
+    batch: str,
+    dry_run: bool,
+    scan_started_ns: int,
 ) -> dict[str, int]:
     result = {"files_read": 0, "created": 0, "skipped": 0, "gaps": 0}
     path = session.meta_path
     if path is None:
         return result
     if (
-        path.parent != session.root
+        session.root.is_symlink()
+        or path.parent != session.root
         or path.name != f"{session.session_id}.meta"
-        or path.is_symlink()
     ):
         result["gaps"] += _record_gap(
             store,
@@ -559,8 +577,27 @@ def _ingest_metadata(
             dry_run=dry_run,
         )
         return result
+    checkpoint_uri = session.source_uri + "#meta"
     try:
-        raw = path.read_bytes()
+        info = path.stat(follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            raise PermissionError("session metadata is not a regular file")
+        stamp = file_stamp(info)
+        if not dry_run:
+            previous = load_stat_checkpoint(
+                store, PRODUCER, checkpoint_uri, ADAPTER_VERSION
+            )
+            if checkpoint_matches(previous.get("meta"), stamp, info.st_mtime_ns):
+                result["skipped"] = 1
+                return result
+        with os.fdopen(
+            os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+        ) as source:
+            before = os.fstat(source.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise PermissionError("session metadata is not a regular file")
+            raw = source.read()
+            after = os.fstat(source.fileno())
     except OSError:
         result["gaps"] += _record_gap(
             store,
@@ -583,6 +620,19 @@ def _ingest_metadata(
         result["created"] += 1
     elif not dry_run:
         result["skipped"] += 1
+    if not dry_run and stamp == file_stamp(before) == file_stamp(after):
+        try:
+            current_stamp = file_stamp(path.stat(follow_symlinks=False))
+        except OSError:
+            return result
+        if current_stamp == stamp:
+            save_stat_checkpoint(
+                store,
+                PRODUCER,
+                checkpoint_uri,
+                ADAPTER_VERSION,
+                {"meta": [scan_started_ns, stamp]},
+            )
     return result
 
 
@@ -736,6 +786,10 @@ def _as_int(value: Any) -> int:
         return 0
 
 
+class EmptyConversationDatabase(sqlite3.DatabaseError):
+    """A zero-byte source successfully opened as a SQLite database without schema."""
+
+
 def _scan_database(
     store: EvidenceStore,
     session: Session,
@@ -763,6 +817,8 @@ def _scan_database(
         }
         missing = [table for table in TABLES if table not in present]
         if missing:
+            if path.stat(follow_symlinks=False).st_size == 0:
+                raise EmptyConversationDatabase
             raise sqlite3.DatabaseError("required Antigravity tables absent")
         source_events = {
             str(row[0])
@@ -895,14 +951,43 @@ def _scan_database(
                 ADAPTER_VERSION,
                 {"db": [scan_started_ns, stamp]},
             )
-    except (sqlite3.Error, OSError):
-        result["gaps"] += _record_gap(
-            store,
-            session.source_uri,
-            "conversation database unavailable, corrupt, or schema-incompatible; retry next scan",
-            dry_run=dry_run,
-        )
-        result["failed"] = 1
+    except (sqlite3.Error, OSError) as exc:
+        known_empty = False
+        reason = DB_UNAVAILABLE
+        if isinstance(exc, EmptyConversationDatabase):
+            reason = EMPTY_DB_SCHEMA
+            if not dry_run and not _has_table_checkpoint(store, session):
+                # Legacy reports used a generic reason. Only grandfather old gaps
+                # for sources whose database rows have never been captured.
+                captured = store.db.execute(
+                    "SELECT 1 FROM event WHERE producer=? AND source_uri=? "
+                    "AND event_type LIKE '%.row' LIMIT 1",
+                    (PRODUCER, session.source_uri),
+                ).fetchone()
+                known_empty = (
+                    captured is None
+                    and store.db.execute(
+                        "SELECT 1 FROM ingest_gap WHERE producer=? AND source_uri=? "
+                        "AND from_locator IS NULL AND to_locator IS NULL AND "
+                        "(reason=? OR (reason=? AND detected_at < ?)) LIMIT 1",
+                        (
+                            PRODUCER,
+                            session.source_uri,
+                            EMPTY_DB_SCHEMA,
+                            DB_UNAVAILABLE,
+                            LEGACY_DB_GAP_CUTOFF,
+                        ),
+                    ).fetchone()
+                    is not None
+                )
+        if not known_empty:
+            result["gaps"] += _record_gap(
+                store,
+                session.source_uri,
+                reason,
+                dry_run=dry_run,
+            )
+            result["failed"] = 1
     finally:
         if con is not None:
             con.close()
@@ -931,17 +1016,13 @@ def scan_session(
         "failed": 0,
     }
     for key, value in _ingest_metadata(
-        store, session, batch=batch, dry_run=dry_run
+        store, session, batch=batch, dry_run=dry_run, scan_started_ns=scan_started_ns
     ).items():
         result[key] = result.get(key, 0) + value
 
     if session.db_path is None:
         # ACP metadata-only sessions are legitimate unless this URI had prior rows.
-        prior = store.db.execute(
-            "SELECT 1 FROM ingest_checkpoint WHERE producer=? AND source_uri LIKE ? LIMIT 1",
-            (PRODUCER, session.source_uri + "#table=%"),
-        ).fetchone()
-        if prior:
+        if _has_table_checkpoint(store, session):
             missing_gap = _record_gap(
                 store,
                 session.source_uri,

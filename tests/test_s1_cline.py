@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 
@@ -19,6 +20,9 @@ class ClineTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name) / "data"
+        default_root = mock.patch.object(adapter, "DATA_ROOT", self.root)
+        default_root.start()
+        self.addCleanup(default_root.stop)
         self.sessions = self.root / "sessions" / "session-fixture"
         self.sessions.mkdir(parents=True)
         self.session_file = self.sessions / "session-fixture.json"
@@ -200,6 +204,144 @@ class ClineTestCase(unittest.TestCase):
             ).fetchone()[0],
             4,
         )
+
+    def remove_data_root(self) -> None:
+        self.db.unlink(missing_ok=True)
+        self.db.parent.rmdir()
+        self.sessions.rmdir()
+        self.sessions.parent.rmdir()
+        self.root.rmdir()
+
+    def test_never_present_data_root_keeps_historical_gap_without_failure(self) -> None:
+        self.db.unlink()
+        # The present data directory still makes the absent hub unexpected.
+        self.assertEqual((self.scan()["failed"], self.store.stats()["gaps"]), (1, 1))
+        self.remove_data_root()
+        result = self.scan()
+        self.assertEqual((result["failed"], result["gaps"]), (0, 0))
+        self.assertEqual(self.store.stats()["gaps"], 1)
+
+    def test_previously_present_empty_hub_fails_once_when_root_disappears(self) -> None:
+        self.db.unlink()
+        self.create_db([])
+        with mock.patch.object(s1, "now_iso", return_value="2026-12-02T14:00:00Z"):
+            self.assertEqual(self.scan()["failed"], 0)
+            self.remove_data_root()
+            dry_run = self.scan(dry_run=True)
+            first = self.scan()
+            repeat = self.scan()
+        self.assertEqual((dry_run["failed"], dry_run["gaps"]), (1, 0))
+        self.assertEqual((first["failed"], first["gaps"]), (1, 1))
+        self.assertEqual((repeat["failed"], repeat["gaps"]), (0, 0))
+        self.assertEqual(self.store.stats()["gaps"], 1)
+
+    def test_newer_historical_hub_gap_is_preserved_and_acknowledges_loss(self) -> None:
+        uri = "cline://hub-events/hub-production"
+        with mock.patch.object(s1, "now_iso", return_value="2026-10-28T21:43:40Z"):
+            self.assertEqual(self.scan()["created"], 2)
+        checkpoint = dict(self.store.checkpoint(adapter.PRODUCER, uri))
+        with mock.patch.object(s1, "now_iso", return_value="2026-11-07T13:37:34Z"):
+            self.store.record_gap(adapter.PRODUCER, uri, adapter.HUB_UNAVAILABLE)
+        self.remove_data_root()
+        result = self.scan()
+        self.assertEqual((result["failed"], result["gaps"]), (0, 0))
+        self.assertEqual(dict(self.store.checkpoint(adapter.PRODUCER, uri)), checkpoint)
+        self.assertEqual(self.store.stats()["events"], 2)
+        self.assertEqual(self.store.stats()["gaps"], 1)
+
+    def test_hub_gap_older_than_checkpoint_does_not_acknowledge_loss(self) -> None:
+        uri = "cline://hub-events/hub-production"
+        with mock.patch.object(s1, "now_iso", return_value="2026-11-06T13:37:34Z"):
+            self.store.record_gap(adapter.PRODUCER, uri, adapter.HUB_UNAVAILABLE)
+        with mock.patch.object(s1, "now_iso", return_value="2026-11-07T13:37:34Z"):
+            self.assertEqual(self.scan()["failed"], 0)
+        self.remove_data_root()
+        result = self.scan()
+        self.assertEqual((result["failed"], result["gaps"]), (1, 1))
+        self.assertEqual(self.scan()["failed"], 0)
+
+    def test_transient_hub_gap_does_not_acknowledge_removal(self) -> None:
+        with mock.patch.object(s1, "now_iso", return_value="2026-12-02T01:00:00Z"):
+            self.assertEqual(self.scan()["failed"], 0)
+        with (
+            mock.patch.object(s1, "now_iso", return_value="2026-12-02T02:00:00Z"),
+            mock.patch.object(
+                adapter,
+                "_readonly_connection",
+                side_effect=sqlite3.OperationalError("locked"),
+            ),
+        ):
+            result = self.scan()
+            self.assertEqual((result["failed"], result["gaps"]), (1, 1))
+        self.assertEqual(self.scan()["failed"], 0)
+        self.remove_data_root()
+        result = self.scan()
+        self.assertEqual((result["failed"], result["gaps"]), (1, 1))
+        self.assertEqual(self.scan()["failed"], 0)
+
+    def test_restoring_hub_rearms_disappearance_without_sequence_advance(self) -> None:
+        self.db.unlink()
+        self.create_db([])
+        with mock.patch.object(s1, "now_iso", return_value="2026-12-02T14:00:00Z"):
+            self.assertEqual(self.scan()["failed"], 0)
+            self.remove_data_root()
+            self.assertEqual(self.scan()["failed"], 1)
+            self.assertEqual(self.scan()["failed"], 0)
+            self.sessions.mkdir(parents=True)
+            self.db.parent.mkdir()
+            self.create_db([])
+            self.assertEqual(self.scan()["failed"], 0)
+            self.remove_data_root()
+            result = self.scan()
+            self.assertEqual((result["failed"], result["gaps"]), (1, 1))
+            self.assertEqual(self.scan()["failed"], 0)
+
+    def test_missing_explicit_or_non_default_input_fails(self) -> None:
+        self.remove_data_root()
+        self.assertEqual(self.scan(db_path=self.db)["failed"], 1)
+        result = adapter.scan(self.store, data_root=self.root.with_name("typo"))
+        self.assertEqual(result["failed"], 1)
+
+    def test_lost_session_files_only_store_reports_failure(self) -> None:
+        self.db.unlink()
+        self.session_file.write_text('{"text": "synthetic session"}')
+        self.assertEqual(self.scan()["created"], 1)
+        self.session_file.unlink()
+        self.remove_data_root()
+        result = self.scan()
+        self.assertEqual((result["failed"], result["gaps"]), (1, 1))
+
+    def test_starting_at_high_sequence_after_empty_hub_has_no_gaps(self) -> None:
+        self.db.unlink()
+        self.create_db([])
+        self.assertEqual(self.scan()["gaps"], 0)
+        self.db.unlink()
+        self.create_db([(500, "assistant.delta", "session-fixture", "{}", 1000)])
+        result = self.scan()
+        self.assertEqual((result["created"], result["gaps"]), (1, 0))
+
+    def test_zero_limit_does_not_create_false_initial_sequence_gaps(self) -> None:
+        self.db.unlink()
+        self.create_db([(500, "assistant.delta", "session-fixture", "{}", 1000)])
+        self.assertEqual(self.scan(limit=0)["rows_read"], 0)
+        result = self.scan()
+        self.assertEqual((result["created"], result["gaps"]), (1, 0))
+
+    def test_corrupt_or_schema_incompatible_hub_continues_to_fail(self) -> None:
+        self.scan()
+        for contents in (b"invalid hub database", b""):
+            with self.subTest(contents=contents):
+                self.db.write_bytes(contents)
+                self.assertEqual(self.scan()["failed"], 1)
+                self.assertEqual(self.scan()["failed"], 1)
+
+    def test_hub_io_error_continues_to_fail(self) -> None:
+        self.scan()
+        with mock.patch.object(
+            adapter, "_readonly_connection", side_effect=OSError("I/O")
+        ):
+            self.assertEqual(self.scan()["failed"], 1)
+            self.assertEqual(self.scan()["failed"], 1)
 
     def test_dry_run_writes_no_events_gaps_or_checkpoints(self) -> None:
         self.session_file.write_text('{"text":"synthetic dry run"}')
