@@ -273,6 +273,12 @@ hosts:
       # postgresql@18 installed, service none. mariadb installed, service none, 3306 free.
       # Register 5432/3306 only when a service is adopted and started.
 
+    # ── entity (techno-euphora) local previews ───────────────────────────────
+      # Dann's own site (frdminc/techno-euphora projects/dann-web). On-demand only:
+      # `projects/dann-web/bin/serve` binds it; nothing starts it at login.
+      - {port: 8100,  bind: "127.0.0.1", owner: site, service: dann-web-preview, status: planned, must_be_up: false,
+         note: "2026-12-02: MkDocs Material preview of Dann's site. Loopback only, no public address yet; claimed so the preview port is never a guess."}
+
     # Per-session agent tooling that binds a fresh high port every run —
     # matched by `bin/registry_lint.py --reconcile` against each live
     # listener's full command line (substring match), not a fixed port
