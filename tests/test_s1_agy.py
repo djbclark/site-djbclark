@@ -256,6 +256,68 @@ class TestAgyEncodingAndIngest(AgyTestCase):
         self.assertEqual(result["created"], 0)
         self.assertEqual(result["failed"], 0)
 
+    def test_aged_metadata_skips_content_and_event_assignment(self) -> None:
+        meta = self.session.db_path.with_suffix(".meta")
+        meta.write_bytes(b"old metadata")
+        old = time.time_ns() - adapter.RACY_WINDOW_NS - 1_000_000_000
+        for path in (self.session.db_path, meta):
+            os.utime(path, ns=(old, old))
+        self.assertEqual(self.scan()["files_read"], 1)
+        with (
+            mock.patch.object(adapter.os, "open", wraps=adapter.os.open) as open_file,
+            mock.patch.object(
+                adapter, "_put_event", side_effect=AssertionError("event written")
+            ),
+        ):
+            self.assertEqual(self.scan()["files_read"], 0)
+        self.assertNotIn(meta, [call.args[0] for call in open_file.call_args_list])
+        self.assertEqual(self.scan(dry_run=True)["files_read"], 1)
+
+    def test_same_millisecond_metadata_change_is_reread(self) -> None:
+        meta = self.session.db_path.with_suffix(".meta")
+        tick = 1_800_000_000_000_000_000
+        meta.write_bytes(b"first")
+        os.utime(meta, ns=(tick, tick))
+        # Model coarse timestamps where even ctime cannot distinguish these writes.
+        with (
+            mock.patch.object(adapter.time, "time_ns", return_value=tick + 500_000),
+            mock.patch.object(
+                adapter,
+                "file_stamp",
+                side_effect=lambda info: [
+                    info.st_mtime_ns,
+                    info.st_size,
+                    tick,
+                    info.st_dev,
+                    info.st_ino,
+                ],
+            ),
+        ):
+            self.assertEqual(self.scan()["files_read"], 1)
+            meta.write_bytes(b"later")
+            os.utime(meta, ns=(tick, tick))
+            self.assertEqual(self.scan()["files_read"], 1)
+        metadata = self.store.db.execute(
+            "SELECT event_id FROM event WHERE event_type='session_meta' ORDER BY ingest_lsn"
+        )
+        self.assertEqual(
+            [self.store.raw_for(row[0]) for row in metadata], [b"first", b"later"]
+        )
+
+    def test_empty_database_alerts_once_but_transient_errors_keep_failing(self) -> None:
+        self.session.db_path.write_bytes(b"")
+        first = self.scan()
+        repeat = self.scan()
+        self.assertEqual((first["failed"], first["gaps"]), (1, 1))
+        self.assertEqual((repeat["failed"], repeat["gaps"]), (0, 0))
+        for error in (sqlite3.OperationalError("database is locked"), OSError("I/O")):
+            with (
+                self.subTest(error=error),
+                mock.patch.object(adapter, "open_store_readonly", side_effect=error),
+            ):
+                result = self.scan()
+                self.assertEqual((result["failed"], result["gaps"]), (1, 0))
+
     def test_same_millisecond_db_wal_and_brain_changes_are_ingested(self) -> None:
         wal_path = self.roots["ide"] / f"{uuid.uuid4()}.db"
         self.create_db(wal_path, wal=True)
@@ -349,6 +411,7 @@ class TestAgyEncodingAndIngest(AgyTestCase):
         )
 
     def test_dry_run_does_not_write_events_gaps_or_checkpoints(self) -> None:
+        self.session.db_path.with_suffix(".meta").write_bytes(b"dry-run metadata")
         self.session.brain_root.mkdir(parents=True)
         (self.session.brain_root / "notes.md").write_bytes(b"dry-run artifact")
         before = {

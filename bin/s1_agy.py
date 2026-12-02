@@ -541,16 +541,21 @@ def _put_event(
 
 
 def _ingest_metadata(
-    store: EvidenceStore, session: Session, *, batch: str, dry_run: bool
+    store: EvidenceStore,
+    session: Session,
+    *,
+    batch: str,
+    dry_run: bool,
+    scan_started_ns: int,
 ) -> dict[str, int]:
     result = {"files_read": 0, "created": 0, "skipped": 0, "gaps": 0}
     path = session.meta_path
     if path is None:
         return result
     if (
-        path.parent != session.root
+        session.root.is_symlink()
+        or path.parent != session.root
         or path.name != f"{session.session_id}.meta"
-        or path.is_symlink()
     ):
         result["gaps"] += _record_gap(
             store,
@@ -559,8 +564,27 @@ def _ingest_metadata(
             dry_run=dry_run,
         )
         return result
+    checkpoint_uri = session.source_uri + "#meta"
     try:
-        raw = path.read_bytes()
+        info = path.stat(follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            raise PermissionError("session metadata is not a regular file")
+        stamp = file_stamp(info)
+        if not dry_run:
+            previous = load_stat_checkpoint(
+                store, PRODUCER, checkpoint_uri, ADAPTER_VERSION
+            )
+            if checkpoint_matches(previous.get("meta"), stamp, info.st_mtime_ns):
+                result["skipped"] = 1
+                return result
+        with os.fdopen(
+            os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+        ) as source:
+            before = os.fstat(source.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise PermissionError("session metadata is not a regular file")
+            raw = source.read()
+            after = os.fstat(source.fileno())
     except OSError:
         result["gaps"] += _record_gap(
             store,
@@ -583,6 +607,19 @@ def _ingest_metadata(
         result["created"] += 1
     elif not dry_run:
         result["skipped"] += 1
+    if not dry_run and stamp == file_stamp(before) == file_stamp(after):
+        try:
+            current_stamp = file_stamp(path.stat(follow_symlinks=False))
+        except OSError:
+            return result
+        if current_stamp == stamp:
+            save_stat_checkpoint(
+                store,
+                PRODUCER,
+                checkpoint_uri,
+                ADAPTER_VERSION,
+                {"meta": [scan_started_ns, stamp]},
+            )
     return result
 
 
@@ -736,6 +773,10 @@ def _as_int(value: Any) -> int:
         return 0
 
 
+class UnsupportedConversationSchema(sqlite3.DatabaseError):
+    """The source opened successfully but lacks the required table schema."""
+
+
 def _scan_database(
     store: EvidenceStore,
     session: Session,
@@ -763,7 +804,7 @@ def _scan_database(
         }
         missing = [table for table in TABLES if table not in present]
         if missing:
-            raise sqlite3.DatabaseError("required Antigravity tables absent")
+            raise UnsupportedConversationSchema("required Antigravity tables absent")
         source_events = {
             str(row[0])
             for row in store.db.execute(
@@ -775,7 +816,9 @@ def _scan_database(
             columns = _column_names(con, table)
             pk_columns = _pk_names(con, table)
             if not columns or not pk_columns:
-                raise sqlite3.DatabaseError(f"unsupported {table} identity schema")
+                raise UnsupportedConversationSchema(
+                    f"unsupported {table} identity schema"
+                )
             table_uri = _table_checkpoint_uri(session, table)
             checkpoint = None if dry_run else store.checkpoint(PRODUCER, table_uri)
             previous: dict[str, Any] = {}
@@ -895,14 +938,19 @@ def _scan_database(
                 ADAPTER_VERSION,
                 {"db": [scan_started_ns, stamp]},
             )
-    except (sqlite3.Error, OSError):
-        result["gaps"] += _record_gap(
+    except (sqlite3.Error, OSError) as exc:
+        new_gap = _record_gap(
             store,
             session.source_uri,
             "conversation database unavailable, corrupt, or schema-incompatible; retry next scan",
             dry_run=dry_run,
         )
-        result["failed"] = 1
+        result["gaps"] += new_gap
+        result["failed"] = int(
+            bool(new_gap)
+            or dry_run
+            or not isinstance(exc, UnsupportedConversationSchema)
+        )
     finally:
         if con is not None:
             con.close()
@@ -931,7 +979,7 @@ def scan_session(
         "failed": 0,
     }
     for key, value in _ingest_metadata(
-        store, session, batch=batch, dry_run=dry_run
+        store, session, batch=batch, dry_run=dry_run, scan_started_ns=scan_started_ns
     ).items():
         result[key] = result.get(key, 0) + value
 

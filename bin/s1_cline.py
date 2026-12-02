@@ -389,8 +389,22 @@ def ingest_hub_events(
         "failed": 0,
         "unparsed": 0,
     }
+    checkpoint = store.checkpoint(PRODUCER, uri)
     con: sqlite3.Connection | None = None
     try:
+        if db_path is None and checkpoint is None:
+            try:
+                data_root.lstat()
+            except FileNotFoundError:
+                # A gap from a prior scan does not establish that a hub existed.
+                if (
+                    store.db.execute(
+                        "SELECT 1 FROM event WHERE producer=? AND source_uri=? LIMIT 1",
+                        (PRODUCER, uri),
+                    ).fetchone()
+                    is None
+                ):
+                    return result
         con = _readonly_connection(source, data_root)
         table = con.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hub_events'"
@@ -403,7 +417,6 @@ def ingest_hub_events(
         if not REQUIRED_HUB_COLUMNS.issubset(columns):
             raise sqlite3.DatabaseError("hub_events schema unsupported")
         quoted = ",".join('"' + name.replace('"', '""') + '"' for name in columns)
-        checkpoint = store.checkpoint(PRODUCER, uri)
         last_sequence = (
             _checkpoint_sequence(checkpoint["committed_locator"]) if checkpoint else 0
         )
@@ -508,12 +521,13 @@ def ingest_hub_events(
                     confidence=1.0,
                 )
             previous = sequence
-        if not dry_run and previous is not None and previous > last_sequence:
+        committed_sequence = last_sequence if previous is None else previous
+        if not dry_run and (checkpoint is None or committed_sequence > last_sequence):
             store.set_checkpoint(
                 PRODUCER,
                 uri,
-                source_fingerprint=str(previous),
-                committed_locator=f"sequence:{previous}",
+                source_fingerprint=str(committed_sequence),
+                committed_locator=f"sequence:{committed_sequence}",
                 adapter_version=ADAPTER_VERSION,
             )
     except (sqlite3.Error, OSError, PermissionError):

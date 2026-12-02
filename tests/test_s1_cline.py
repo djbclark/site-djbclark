@@ -201,6 +201,36 @@ class ClineTestCase(unittest.TestCase):
             4,
         )
 
+    def test_never_present_data_root_keeps_historical_gap_without_failure(self) -> None:
+        self.db.unlink()
+        # The present data directory still makes the absent hub unexpected.
+        self.assertEqual((self.scan()["failed"], self.store.stats()["gaps"]), (1, 1))
+        self.db.parent.rmdir()
+        self.sessions.rmdir()
+        self.sessions.parent.rmdir()
+        self.root.rmdir()
+        result = self.scan()
+        self.assertEqual((result["failed"], result["gaps"]), (0, 0))
+        self.assertEqual(self.store.stats()["gaps"], 1)
+
+    def test_previously_present_empty_hub_fails_when_root_disappears(self) -> None:
+        self.db.unlink()
+        self.create_db([])
+        self.assertEqual(self.scan()["failed"], 0)
+        self.db.unlink()
+        self.db.parent.rmdir()
+        self.sessions.rmdir()
+        self.sessions.parent.rmdir()
+        self.root.rmdir()
+        result = self.scan()
+        self.assertEqual((result["failed"], result["gaps"]), (1, 1))
+
+    def test_corrupt_hub_continues_to_fail(self) -> None:
+        self.scan()
+        self.db.write_bytes(b"invalid hub database")
+        self.assertEqual(self.scan()["failed"], 1)
+        self.assertEqual(self.scan()["failed"], 1)
+
     def test_dry_run_writes_no_events_gaps_or_checkpoints(self) -> None:
         self.session_file.write_text('{"text":"synthetic dry run"}')
         self.messages_file.write_text('{"text":"synthetic dry run"}')
