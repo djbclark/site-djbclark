@@ -1,8 +1,8 @@
 contract_version: 1
 product: stayturgid
 product_version: '2.7'
-product_commit: 812c52a841f0a4ed80ac5734f561e770747ceb2c
-synced: '2026-12-02T14:01:54Z'
+product_commit: 22324fd7ea41c4db4eb25c0a4c103d3a8d2ae537
+synced: '2026-12-02T14:35:27Z'
 files:
 - path: generated/stayturgid/README.md
   sha256: 2c25bc99ead97c585679ccf1dde469eb7f7a0fdc5d2476180e7957fa1d058a9d
