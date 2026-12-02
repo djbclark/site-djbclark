@@ -32,9 +32,6 @@
 hosts:
   mac:
     ports:
-      # ShizukuPlus #728 disposable emulator. Release both after verified teardown.
-      - {port: 5584, bind: "127.0.0.1", owner: site, service: shizuku-728-emulator-console, status: planned, must_be_up: false}
-      - {port: 5585, bind: "127.0.0.1", owner: site, service: shizuku-728-emulator-adb, status: planned, must_be_up: false}
       # ── stayturgid (control node) ────────────────────────────────────────
       - {port: 80,    bind: "*",         owner: site, service: caddy-http-redirect, status: active,
          note: "Phase D1: com.djbclark.caddy; legacy plist archived and removed in D7"}
