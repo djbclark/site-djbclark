@@ -36,6 +36,9 @@ SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 MAX_SEARCH_CHARS = 12_000
 MAX_WALK_NODES = 20_000
 MAX_WALK_DEPTH = 24
+HUB_UNAVAILABLE = (
+    "hub event database unavailable, corrupt, or schema-incompatible; retry next scan"
+)
 REQUIRED_HUB_COLUMNS = {
     "sequence",
     "event",
@@ -392,10 +395,37 @@ def ingest_hub_events(
     checkpoint = store.checkpoint(PRODUCER, uri)
     con: sqlite3.Connection | None = None
     try:
-        if db_path is None and checkpoint is None:
+        if db_path is None:
             try:
                 data_root.lstat()
             except FileNotFoundError:
+                if checkpoint is not None:
+                    # Key new gaps to this checkpoint even if both writes share one second.
+                    locator = f"checkpoint:{checkpoint['updated_at']}:{checkpoint['committed_locator']}"
+                    gap = store.db.execute(
+                        "SELECT 1 FROM ingest_gap WHERE producer=? AND source_uri=? "
+                        "AND reason=? AND to_locator IS NULL AND "
+                        "((from_locator IS NULL AND detected_at > ?) OR from_locator=?) "
+                        "LIMIT 1",
+                        (
+                            PRODUCER,
+                            uri,
+                            HUB_UNAVAILABLE,
+                            checkpoint["updated_at"],
+                            locator,
+                        ),
+                    ).fetchone()
+                    if gap is None or dry_run:
+                        result["failed"] = 1
+                        if not dry_run:
+                            store.record_gap(
+                                PRODUCER,
+                                uri,
+                                HUB_UNAVAILABLE,
+                                from_locator=locator,
+                            )
+                            result["gaps"] = 1
+                    return result
                 # A gap from a prior scan does not establish that a hub existed.
                 if (
                     store.db.execute(
@@ -530,11 +560,11 @@ def ingest_hub_events(
                 committed_locator=f"sequence:{committed_sequence}",
                 adapter_version=ADAPTER_VERSION,
             )
-    except (sqlite3.Error, OSError, PermissionError):
+    except (sqlite3.Error, OSError):
         result["gaps"] += _record_gap(
             store,
             uri,
-            "hub event database unavailable, corrupt, or schema-incompatible; retry next scan",
+            HUB_UNAVAILABLE,
             dry_run=dry_run,
         )
         result["failed"] = 1
