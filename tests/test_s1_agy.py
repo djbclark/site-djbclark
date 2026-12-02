@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import builtins
+import os
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 import uuid
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -226,6 +229,80 @@ class TestAgyEncodingAndIngest(AgyTestCase):
             )
         result = adapter.scan_session(self.store, session, batch="wal-test")
         self.assertEqual(result["created"], 7)
+
+    def test_aged_unchanged_sources_skip_sqlite_and_brain_content(self) -> None:
+        brain = self.session.brain_root
+        brain.mkdir(parents=True)
+        artifact = brain / "notes.md"
+        artifact.write_bytes(b"unchanged artifact")
+        old = time.time_ns() - adapter.RACY_WINDOW_NS - 1_000_000_000
+        for path in (self.session.db_path, artifact):
+            os.utime(path, ns=(old, old))
+        self.assertEqual(self.scan()["created"], 8)
+        with (
+            mock.patch.object(
+                sqlite3, "connect", side_effect=AssertionError("SQLite opened")
+            ),
+            mock.patch.object(
+                Path, "read_bytes", side_effect=AssertionError("content read")
+            ),
+            mock.patch.object(
+                adapter, "_put_event", side_effect=AssertionError("event written")
+            ),
+        ):
+            result = self.scan()
+        self.assertEqual(result["rows_read"], 0)
+        self.assertEqual(result["brain_files"], 0)
+        self.assertEqual(result["created"], 0)
+        self.assertEqual(result["failed"], 0)
+
+    def test_same_millisecond_db_wal_and_brain_changes_are_ingested(self) -> None:
+        wal_path = self.roots["ide"] / f"{uuid.uuid4()}.db"
+        self.create_db(wal_path, wal=True)
+        wal = wal_path.with_name(wal_path.name + "-wal")
+        brain = self.session.brain_root
+        brain.mkdir(parents=True)
+        artifact = brain / "notes.md"
+        artifact.write_bytes(b"first")
+        # Model a filesystem that reports the same mtime for nearby writes.
+        tick = 1_800_000_000_000_000_000
+        db = self.session.db_path
+        for path in (db, wal, artifact):
+            os.utime(path, ns=(tick, tick))
+        with (
+            mock.patch.object(adapter.time, "time_ns", return_value=tick + 500_000),
+            mock.patch.object(
+                adapter,
+                "file_stamp",
+                side_effect=lambda info: [info.st_mtime_ns, info.st_size],
+            ),
+        ):
+            self.assertEqual(self.scan()["created"], 15)
+            before = adapter.sqlite_source_stamp(db)
+            with closing(sqlite3.connect(db)) as writer, writer:
+                writer.execute("UPDATE steps SET status=4")
+            self._wal_writer.execute("UPDATE steps SET status=5")
+            self._wal_writer.commit()
+            artifact.write_bytes(b"later")
+            for path in (db, wal, artifact):
+                os.utime(path, ns=(tick, tick))
+            after = adapter.sqlite_source_stamp(db)
+            self.assertEqual(before[0], after[0])
+            self.assertNotEqual(before[1], after[1])
+            result = self.scan()
+        self.assertEqual(result["created"], 3)
+        self.assertEqual(result["brain_files"], 1)
+        self.assertEqual(result["rows_read"], 14)
+        self.assertEqual(result["failed"], 0)
+
+    def test_missing_checkpointed_database_only_fails_when_gap_is_new(self) -> None:
+        self.scan()
+        self.session.db_path.unlink()
+        first = self.scan()
+        second = self.scan()
+        self.assertEqual((first["failed"], first["gaps"]), (1, 1))
+        self.assertEqual((second["failed"], second["gaps"]), (0, 0))
+        self.assertEqual(self.store.stats()["events"], 7)
 
     def test_duplicate_uuid_across_stores_has_distinct_sources(self) -> None:
         other = self.make_session("acp", self.session_id)

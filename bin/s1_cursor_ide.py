@@ -12,9 +12,8 @@ SQLite is opened with ``mode=ro`` (never ``immutable=1``), allowing live WAL
 rows to be read without a checkpoint or source write. Every selected row is a
 deterministic typed-JSON envelope; TEXT and BLOB values retain their storage
 type and round-trip bytes, and the SHA-256 in the locator makes in-place edits
-new append-only events. A digest is streamed per table for checkpointing, so a
-second unchanged pass hashes rows but does not re-encode envelopes or extract
-text. JSON text fields are projected through a bounded generic walk;
+new append-only events. A digest is streamed per table for checkpointing. A separate file stamp
+skips SQLite reads for unchanged databases and WALs outside the race window. JSON text fields are projected through a bounded generic walk;
 protobuf-looking binary uses the schema-agnostic extractor shared with the
 Antigravity adapter. Projection failures never discard the raw row.
 
@@ -30,6 +29,7 @@ import json
 import re
 import sqlite3
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -139,8 +139,8 @@ def _readonly_connection(path: Path) -> sqlite3.Connection:
     return con
 
 
-def open_database_readonly(source: DatabaseSource) -> sqlite3.Connection:
-    """Refuse symlinks/sidecars and open only a discovered state.vscdb."""
+def _checked_db_path(source: DatabaseSource) -> Path:
+    """Refuse symlinks/sidecars and accept only a discovered state.vscdb."""
     path = source.db_path
     if (
         path.name != "state.vscdb"
@@ -164,7 +164,11 @@ def open_database_readonly(source: DatabaseSource) -> sqlite3.Connection:
         raise PermissionError(
             "database resolved outside its allow-listed root"
         ) from exc
-    return _readonly_connection(path)
+    return path
+
+
+def open_database_readonly(source: DatabaseSource) -> sqlite3.Connection:
+    return _readonly_connection(_checked_db_path(source))
 
 
 def _allowed_key(table: str, key: str) -> bool:
@@ -591,16 +595,11 @@ def _scan_workspace_json(
     digest = hashlib.sha256(raw).hexdigest()
     locator = locator_prefix + digest
     if (
-        locator
-        in {
-            str(row[0])
-            for row in store.db.execute(
-                "SELECT source_locator FROM event WHERE producer=? AND source_uri=?",
-                (PRODUCER, source.source_uri),
-            )
-        }
-        if not dry_run
-        else False
+        not dry_run
+        and store.db.execute(
+            "SELECT 1 FROM event WHERE producer=? AND source_uri=? AND source_locator=? LIMIT 1",
+            (PRODUCER, source.source_uri, locator),
+        ).fetchone()
     ):
         result["skipped"] += 1
         return
@@ -619,28 +618,26 @@ def _scan_workspace_json(
         result["skipped"] += 1
 
 
-def scan_source(
+def _scan_database(
     store: EvidenceStore,
     source: DatabaseSource,
     *,
     batch: str,
-    dry_run: bool = False,
-) -> dict[str, int]:
-    result = {
-        "sessions": 1,
-        "rows_read": 0,
-        "files_read": 0,
-        "brain_files": 0,
-        "created": 0,
-        "skipped": 0,
-        "unparsed": 0,
-        "protobuf_parsed": 0,
-        "gaps": 0,
-        "failed": 0,
-        "json_parsed": 0,
-    }
+    dry_run: bool,
+    scan_started_ns: int,
+    result: dict[str, int],
+) -> None:
     con: sqlite3.Connection | None = None
     try:
+        path = _checked_db_path(source)
+        checkpoint_uri = source.source_uri + "#db"
+        if not dry_run:
+            stamp = agy.sqlite_source_stamp(path)
+            previous = agy.load_stat_checkpoint(
+                store, PRODUCER, checkpoint_uri, ADAPTER_VERSION
+            )
+            if agy.sqlite_checkpoint_matches(previous, stamp):
+                return
         con = open_database_readonly(source)
         present = {
             str(row[0])
@@ -658,9 +655,22 @@ def scan_source(
                 dry_run=dry_run,
                 result=result,
             )
-        if not source.db_path.is_file():
+        if not path.is_file():
             raise sqlite3.OperationalError("state.vscdb vanished mid-scan")
-    except (sqlite3.Error, OSError, PermissionError, UnicodeError, ValueError):
+        if (
+            not dry_run
+            and not result["failed"]
+            and stamp is not None
+            and stamp == agy.sqlite_source_stamp(path)
+        ):
+            agy.save_stat_checkpoint(
+                store,
+                PRODUCER,
+                checkpoint_uri,
+                ADAPTER_VERSION,
+                {"db": [scan_started_ns, stamp]},
+            )
+    except (sqlite3.Error, OSError, UnicodeError, ValueError):
         result["gaps"] += _record_gap(
             store,
             source.source_uri,
@@ -671,6 +681,39 @@ def scan_source(
     finally:
         if con is not None:
             con.close()
+
+
+def scan_source(
+    store: EvidenceStore,
+    source: DatabaseSource,
+    *,
+    batch: str,
+    dry_run: bool = False,
+    scan_started_ns: int | None = None,
+) -> dict[str, int]:
+    if scan_started_ns is None:
+        scan_started_ns = time.time_ns()
+    result = {
+        "sessions": 1,
+        "rows_read": 0,
+        "files_read": 0,
+        "brain_files": 0,
+        "created": 0,
+        "skipped": 0,
+        "unparsed": 0,
+        "protobuf_parsed": 0,
+        "gaps": 0,
+        "failed": 0,
+        "json_parsed": 0,
+    }
+    _scan_database(
+        store,
+        source,
+        batch=batch,
+        dry_run=dry_run,
+        scan_started_ns=scan_started_ns,
+        result=result,
+    )
     _scan_workspace_json(store, source, batch=batch, dry_run=dry_run, result=result)
     result["blobs_read"] = result["rows_read"]
     result["graph_raw"] = result["protobuf_parsed"]
@@ -686,6 +729,7 @@ def scan(
     dry_run: bool = False,
     limit: int | None = None,
 ) -> dict[str, int]:
+    scan_started_ns = time.time_ns()
     totals = {
         "sessions": 0,
         "rows_read": 0,
@@ -706,13 +750,15 @@ def scan(
         sources = sources[: max(limit, 0)]
     batch = batch or f"{PRODUCER}:{now_iso()}"
     for source in sources:
-        current = scan_source(store, source, batch=batch, dry_run=dry_run)
+        current = scan_source(
+            store, source, batch=batch, dry_run=dry_run, scan_started_ns=scan_started_ns
+        )
         for key in totals:
             totals[key] += current.get(key, 0)
     if limit is None and not dry_run:
         selected_kinds = {kind} if kind else {"global", "profile", "workspace"}
         checkpoints = store.db.execute(
-            "SELECT DISTINCT source_uri FROM ingest_checkpoint WHERE producer=?",
+            "SELECT source_uri FROM ingest_checkpoint WHERE producer=? AND source_uri LIKE '%#table=%'",
             (PRODUCER,),
         ).fetchall()
         present = {source.source_uri for source in sources}
@@ -726,12 +772,13 @@ def scan(
             if db_kind not in selected_kinds:
                 continue
             seen.add(base_uri)
-            totals["gaps"] += _record_gap(
+            missing_gap = _record_gap(
                 store,
                 base_uri,
                 "previously checkpointed Cursor state database is no longer present",
             )
-            totals["failed"] = 1
+            totals["gaps"] += missing_gap
+            totals["failed"] = max(totals["failed"], missing_gap)
     return totals
 
 

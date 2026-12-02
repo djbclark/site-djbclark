@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -207,6 +209,29 @@ class TestCursorIdeIngest(CursorIdeTestCase):
         self.assertEqual(count, 10)
         result = adapter.scan_source(self.store, source, batch="wal-test")
         self.assertGreater(result["created"], 0)
+
+    def test_aged_unchanged_database_skips_sqlite_and_checks_workspace_json(
+        self,
+    ) -> None:
+        old = time.time_ns() - adapter.agy.RACY_WINDOW_NS - 1_000_000_000
+        os.utime(self.db_path, ns=(old, old))
+        self.assertGreater(self.scan()["created"], 0)
+        self.workspace_json.write_text('{"folder":"/synthetic/changed"}')
+        with mock.patch.object(
+            sqlite3, "connect", side_effect=AssertionError("SQLite opened")
+        ):
+            result = self.scan()
+        self.assertEqual(result["rows_read"], 0)
+        self.assertEqual(result["created"], 1)
+        self.assertEqual(result["failed"], 0)
+
+    def test_missing_checkpointed_database_only_fails_when_gap_is_new(self) -> None:
+        self.scan()
+        self.db_path.unlink()
+        first = adapter.scan(self.store, roots=self.roots)
+        second = adapter.scan(self.store, roots=self.roots)
+        self.assertEqual((first["failed"], first["gaps"]), (1, 1))
+        self.assertEqual((second["failed"], second["gaps"]), (0, 0))
 
     def test_dry_run_writes_no_events_gaps_or_checkpoints(self) -> None:
         before = (
