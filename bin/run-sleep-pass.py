@@ -18,6 +18,10 @@ Two checks, both read-only:
   B. WAKE-STALE        a wake file's newest entry is older than --stale-hours while its repo has commits
                        inside that window: work is happening and the journal is silent, which is §B.5's
                        failure in slow motion. Consumer: djbclark.
+
+A finding is reported when it first appears and then again every --rearm-hours while it persists
+(default 24, 0 disables), because "report once then stay quiet until it clears" makes an ignored
+problem indistinguishable from a fixed one.
 State is kept so each finding is reported once and re-arms only after it clears:
 
   ~/.local/state/fleet-watch/runner.json   { "reported": { "<fingerprint>": "<iso>" }, "checked_at": ... }
@@ -153,6 +157,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--reset-state", action="store_true")
     ap.add_argument("--no-ping", action="store_true", help="report on stdout only (for a first run)")
+    ap.add_argument("--rearm-hours", type=float, default=24.0,
+                    help="re-alert a finding that is still present after this many hours (0 disables)")
     args = ap.parse_args(argv)
 
     repos = [os.path.expanduser(r) for r in args.repos]
@@ -170,11 +176,24 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError):
             previous = {}
 
+    # Re-arm: a finding that is ignored must not go silent forever. Previous behaviour was
+    # "report once, then quiet until it clears", which is right for a transient blip and wrong
+    # for a real problem nobody acted on - the check would look healthy by staying quiet.
+    rearm_after = args.rearm_hours * 3600
     fresh = []
     for f in findings:
         fingerprint = f"{f['check']}:{f['source']}:{f['detail'][:60]}"
         f["fingerprint"] = fingerprint
-        if fingerprint not in previous:
+        seen_at = previous.get(fingerprint)
+        if seen_at is None:
+            fresh.append(f)
+            continue
+        try:
+            age = now() - calendar.timegm(time.strptime(seen_at, "%Y-%m-%dT%H:%M:%SZ"))
+        except (ValueError, TypeError):
+            age = rearm_after
+        if age >= rearm_after:
+            f["rearmed"] = True
             fresh.append(f)
 
     payload = {"checked_at": iso(now()), "wake_files": len(wake_files),
@@ -195,7 +214,12 @@ def main(argv: list[str] | None = None) -> int:
             print("runner: cannot reach hermes-ping; findings printed only", file=sys.stderr)
 
     # Keep only fingerprints that are still present, so a cleared finding re-arms if it returns.
-    keep = {f["fingerprint"]: iso(now()) for f in findings}
+    keep = {}
+    for f in findings:
+        if f in fresh:
+            keep[f["fingerprint"]] = iso(now())
+        elif f["fingerprint"] in previous:
+            keep[f["fingerprint"]] = previous[f["fingerprint"]]
     try:
         os.makedirs(os.path.dirname(args.state), exist_ok=True)
         tmp = args.state + ".tmp"
