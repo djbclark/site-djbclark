@@ -87,6 +87,16 @@ def verdict(pool: dict) -> str:
     above_floor = headroom is None or floor is None or headroom > floor
     if pool.get("usable_now", True) and (headroom or 0) > 0 and above_floor:
         return "usable"
+    # aiuse 5.9.0 / schema 1.9 publishes the publisher's own recovery class, which is better
+    # than anything we can infer: reset = a published reset, top_up = money, operator = a
+    # human decision, unknown = the collector could not tell. Prefer it when present.
+    recovery = str(pool.get("recovery") or "").lower()
+    if recovery == "reset":
+        return "quota"
+    if recovery in ("top_up", "operator"):
+        return "broken"
+    if recovery == "unknown":
+        return "unknown"
     reason = str(pool.get("reason") or "").lower()
     if any(hint in reason for hint in AUTH_HINTS):
         return "broken"
@@ -110,6 +120,7 @@ def survey(report: dict) -> dict[str, dict]:
                 "usable": verdict(pool),
                 "reason": pool.get("reason"),
                 "available_at": pool.get("available_at"),
+                "recovery": pool.get("recovery"),
                 "headroom": pool.get("headroom_percent"),
                 "window": pool.get("binding_window"),
             }
@@ -155,8 +166,13 @@ def summary(current: dict) -> str:
     # "broken" sent a reader looking for a payment problem that did not exist.
     broken = sorted(
         f"{p['provider']}/{p['account']}:{(p.get('pool_id') or '?').split(':')[-1]}"
-        f"({p.get('reason') or 'no reason'}{'' if p.get('available_at') else ', no reset'})"
+        f"({p.get('reason') or 'no reason'}"
+        f"{', ' + str(p['recovery']) if p.get('recovery') else ('' if p.get('available_at') else ', no reset')})"
         for p in every if p["usable"] == "broken"
+    )
+    unknown = sorted(
+        f"{p['provider']}/{p['account']}:{(p.get('pool_id') or '?').split(':')[-1]}"
+        for p in every if p["usable"] == "unknown"
     )
     waiting = sorted(
         f"{p['provider']}/{p['account']}:{(p.get('pool_id') or '?').split(':')[-1]}"
@@ -165,6 +181,8 @@ def summary(current: dict) -> str:
     )
     if waiting:
         line += "; waiting on a reset: " + ", ".join(waiting[:4])
+    if unknown:
+        line += "; cannot judge: " + ", ".join(unknown[:4])
     if broken:
         shown = broken[:6]
         line += "; broken: " + ", ".join(shown)
