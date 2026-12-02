@@ -29,9 +29,12 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import stat
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -65,6 +68,7 @@ TABLES = (
 ALLOWED_BRAIN_EXTENSIONS = frozenset(
     {".md", ".json", ".txt", ".py", ".toml", ".yaml", ".yml", ".sh"}
 )
+RACY_WINDOW_NS = 2_000_000_000
 MAX_BRAIN_FILE_BYTES = 4 * 1024 * 1024
 MAX_PROTO_BYTES_PER_ROW = 1024 * 1024
 MAX_PROTO_DEPTH = 6
@@ -139,7 +143,7 @@ def _readonly_connection(path: Path) -> sqlite3.Connection:
     return con
 
 
-def open_store_readonly(session: Session) -> sqlite3.Connection:
+def _checked_db_path(session: Session) -> Path:
     path = session.db_path
     if (
         path is None
@@ -159,7 +163,93 @@ def open_store_readonly(session: Session) -> sqlite3.Connection:
     for suffix in ("-wal", "-shm"):
         if path.with_name(path.name + suffix).is_symlink():
             raise PermissionError("SQLite sidecar is a symlink")
-    return _readonly_connection(path)
+    return path
+
+
+def open_store_readonly(session: Session) -> sqlite3.Connection:
+    return _readonly_connection(_checked_db_path(session))
+
+
+def file_stamp(info: os.stat_result) -> list[int]:
+    return [info.st_mtime_ns, info.st_size, info.st_ctime_ns, info.st_dev, info.st_ino]
+
+
+def sqlite_source_stamp(path: Path) -> list | None:
+    """Probe a validated SQLite path without opening a SQLite connection."""
+    try:
+        with os.fdopen(
+            os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK),
+            "rb",
+            buffering=0,
+        ) as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            header = source.read(28)
+        if len(header) != 28 or not header.startswith(b"SQLite format 3\x00"):
+            return None
+        wal = path.with_name(path.name + "-wal")
+        try:
+            wal_info = wal.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            wal_stamp = None
+        else:
+            if not stat.S_ISREG(wal_info.st_mode):
+                return None
+            wal_stamp = file_stamp(wal_info)
+        db_stamp = file_stamp(info)
+        if db_stamp != file_stamp(path.stat(follow_symlinks=False)):
+            return None
+        return [db_stamp, int.from_bytes(header[24:28], "big"), wal_stamp]
+    except OSError:
+        return None
+
+
+def load_stat_checkpoint(
+    store: EvidenceStore, producer: str, uri: str, version: str
+) -> dict:
+    checkpoint = store.checkpoint(producer, uri)
+    if checkpoint is not None and checkpoint["adapter_version"] == version:
+        try:
+            payload = json.loads(checkpoint["source_fingerprint"])
+        except (TypeError, ValueError):
+            return {}
+        if isinstance(payload, dict):
+            return payload
+    return {}
+
+
+def save_stat_checkpoint(
+    store: EvidenceStore, producer: str, uri: str, version: str, payload: dict
+) -> None:
+    store.set_checkpoint(
+        producer,
+        uri,
+        source_fingerprint=json.dumps(payload, separators=(",", ":")),
+        committed_locator=None,
+        adapter_version=version,
+    )
+
+
+def checkpoint_matches(previous: object, stamp: list, mtime_ns: int) -> bool:
+    # Like Git's racily clean index, re-read when a file timestamp is close to
+    # the start of the scan that recorded it, even if file metadata matches.
+    return (
+        isinstance(previous, list)
+        and len(previous) == 2
+        and isinstance(previous[0], int)
+        and mtime_ns + RACY_WINDOW_NS < previous[0]
+        and previous[1] == stamp
+    )
+
+
+def sqlite_checkpoint_matches(previous: dict, stamp: list | None) -> bool:
+    if stamp is None:
+        return False
+    db, _, wal = stamp
+    return checkpoint_matches(
+        previous.get("db"), stamp, max(db[0], wal[0] if wal is not None else 0)
+    )
 
 
 def _column_names(con: sqlite3.Connection, table: str) -> list[str]:
@@ -540,13 +630,41 @@ def _brain_files(session: Session) -> list[Path]:
     return out
 
 
+def _read_brain_file(path: Path) -> bytes | None:
+    with os.fdopen(
+        os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+    ) as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise PermissionError("brain artifact is not a regular file")
+        if info.st_size > MAX_BRAIN_FILE_BYTES:
+            return None
+        raw = source.read(MAX_BRAIN_FILE_BYTES + 1)
+        return raw if len(raw) <= MAX_BRAIN_FILE_BYTES else None
+
+
 def _ingest_brain(
-    store: EvidenceStore, session: Session, *, batch: str, dry_run: bool
+    store: EvidenceStore,
+    session: Session,
+    *,
+    batch: str,
+    dry_run: bool,
+    scan_started_ns: int,
 ) -> dict[str, int]:
     result = {"brain_files": 0, "created": 0, "skipped": 0, "gaps": 0}
+    checkpoint_uri = session.source_uri + "#brain"
+    previous = (
+        {}
+        if dry_run
+        else load_stat_checkpoint(store, PRODUCER, checkpoint_uri, ADAPTER_VERSION)
+    )
+    current = {}
     for path in _brain_files(session):
+        relative = path.relative_to(session.brain_root).as_posix()
         try:
-            size = path.stat().st_size
+            info = path.stat(follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                continue
         except OSError:
             result["gaps"] += _record_gap(
                 store,
@@ -555,28 +673,36 @@ def _ingest_brain(
                 dry_run=dry_run,
             )
             continue
-        if size > MAX_BRAIN_FILE_BYTES:
+        stamp = file_stamp(info)
+        if info.st_size <= MAX_BRAIN_FILE_BYTES and checkpoint_matches(
+            previous.get(relative), stamp, info.st_mtime_ns
+        ):
+            current[relative] = previous[relative]
+            result["skipped"] += 1
+            continue
+        try:
+            raw = (
+                _read_brain_file(path) if info.st_size <= MAX_BRAIN_FILE_BYTES else None
+            )
+        except OSError:
+            result["gaps"] += _record_gap(
+                store,
+                session.source_uri,
+                "allow-listed brain artifact unavailable",
+                dry_run=dry_run,
+            )
+            continue
+        if raw is None:
             result["gaps"] += _record_gap(
                 store,
                 session.source_uri,
                 "allow-listed brain artifact exceeds size cap",
-                from_locator=path.relative_to(session.brain_root).as_posix(),
-                dry_run=dry_run,
-            )
-            continue
-        try:
-            raw = path.read_bytes()
-        except OSError:
-            result["gaps"] += _record_gap(
-                store,
-                session.source_uri,
-                "allow-listed brain artifact unavailable",
+                from_locator=relative,
                 dry_run=dry_run,
             )
             continue
         result["brain_files"] += 1
         digest = hashlib.sha256(raw).hexdigest()
-        relative = path.relative_to(session.brain_root).as_posix()
         locator = f"brain:{quote(relative, safe='/')}:{digest}"
         if _put_event(
             store,
@@ -591,6 +717,15 @@ def _ingest_brain(
             result["created"] += 1
         elif not dry_run:
             result["skipped"] += 1
+        if not dry_run:
+            try:
+                after = file_stamp(path.stat(follow_symlinks=False))
+            except OSError:
+                continue
+            if stamp == after:
+                current[relative] = [scan_started_ns, stamp]
+    if not dry_run and current != previous:
+        save_stat_checkpoint(store, PRODUCER, checkpoint_uri, ADAPTER_VERSION, current)
     return result
 
 
@@ -601,13 +736,188 @@ def _as_int(value: Any) -> int:
         return 0
 
 
+def _scan_database(
+    store: EvidenceStore,
+    session: Session,
+    *,
+    batch: str,
+    dry_run: bool,
+    scan_started_ns: int,
+    result: dict[str, int],
+) -> None:
+    con: sqlite3.Connection | None = None
+    try:
+        path = _checked_db_path(session)
+        checkpoint_uri = session.source_uri + "#db"
+        if not dry_run:
+            stamp = sqlite_source_stamp(path)
+            previous_source = load_stat_checkpoint(
+                store, PRODUCER, checkpoint_uri, ADAPTER_VERSION
+            )
+            if sqlite_checkpoint_matches(previous_source, stamp):
+                return
+        con = open_store_readonly(session)
+        present = {
+            str(row[0])
+            for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        missing = [table for table in TABLES if table not in present]
+        if missing:
+            raise sqlite3.DatabaseError("required Antigravity tables absent")
+        source_events = {
+            str(row[0])
+            for row in store.db.execute(
+                "SELECT source_locator FROM event WHERE producer=? AND source_uri=?",
+                (PRODUCER, session.source_uri),
+            )
+        }
+        for table in TABLES:
+            columns = _column_names(con, table)
+            pk_columns = _pk_names(con, table)
+            if not columns or not pk_columns:
+                raise sqlite3.DatabaseError(f"unsupported {table} identity schema")
+            table_uri = _table_checkpoint_uri(session, table)
+            checkpoint = None if dry_run else store.checkpoint(PRODUCER, table_uri)
+            previous: dict[str, Any] = {}
+            if checkpoint is not None:
+                try:
+                    previous = json.loads(checkpoint["source_fingerprint"])
+                except (TypeError, ValueError):
+                    previous = {}
+            digest = hashlib.sha256()
+            count = 0
+            max_key = ""
+            quoted_columns = ",".join(
+                '"' + name.replace('"', '""') + '"' for name in columns
+            )
+            ordering = ",".join(
+                '"' + name.replace('"', '""') + '"' for name in pk_columns
+            )
+            cursor = con.execute(
+                f'SELECT {quoted_columns} FROM "{table}" ORDER BY {ordering}'
+            )
+            for row in cursor:
+                count += 1
+                result["rows_read"] += 1
+                row_bytes = canonical_row_bytes(table, columns, row)
+                row_hash = hashlib.sha256(row_bytes).hexdigest()
+                digest.update(bytes.fromhex(row_hash))
+                primary_key = _primary_key(row, pk_columns)
+                max_key = primary_key
+                locator = f"{table}:row:{primary_key}:sha256:{row_hash}"
+                if locator in source_events:
+                    result["skipped"] += 1
+                    continue
+                try:
+                    projection, parsed, saw_blob = _row_projection(row, columns)
+                except Exception:  # noqa: BLE001 - retain the unparsed raw row
+                    projection, parsed, saw_blob = "", False, True
+                result["protobuf_parsed"] += int(parsed)
+                result["unparsed"] += int(saw_blob and not parsed)
+                raw = encode_row(table, columns, row, projection)
+                sequence = (
+                    _as_int(row[pk_columns[0]])
+                    if isinstance(row[pk_columns[0]], int)
+                    else None
+                )
+                try:
+                    created = _put_event(
+                        store,
+                        session,
+                        locator,
+                        raw,
+                        event_type=f"{table}.row",
+                        batch=batch,
+                        dry_run=dry_run,
+                        source_seq=sequence,
+                    )
+                except SourceMutated:
+                    result["gaps"] += _record_gap(
+                        store,
+                        session.source_uri,
+                        f"{table} event identity collision",
+                        from_locator=locator,
+                        dry_run=dry_run,
+                    )
+                    result["failed"] = 1
+                    continue
+                if created:
+                    result["created"] += 1
+                elif not dry_run:
+                    result["skipped"] += 1
+
+            old_count = _as_int(previous.get("count"))
+            if previous and (count < old_count or (old_count and not max_key)):
+                result["gaps"] += _record_gap(
+                    store,
+                    session.source_uri,
+                    f"{table} rows shrank or were removed; retained events are not deleted",
+                    from_locator=f"count={old_count};max={previous.get('max_key', '')}",
+                    to_locator=f"count={count};max={max_key}",
+                    dry_run=dry_run,
+                )
+            if not dry_run:
+                fingerprint = json.dumps(
+                    {
+                        "count": count,
+                        "max_key": max_key,
+                        "sha256": digest.hexdigest(),
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                if (
+                    checkpoint is None
+                    or checkpoint["source_fingerprint"] != fingerprint
+                ):
+                    store.set_checkpoint(
+                        PRODUCER,
+                        table_uri,
+                        source_fingerprint=fingerprint,
+                        committed_locator=f"count={count};max={max_key}",
+                        adapter_version=ADAPTER_VERSION,
+                    )
+        if not path.is_file():
+            raise sqlite3.OperationalError("conversation database vanished mid-scan")
+        # Closing any raw fd on the database can release SQLite’s POSIX locks.
+        con.close()
+        con = None
+        if (
+            not dry_run
+            and not result["failed"]
+            and stamp is not None
+            and stamp == sqlite_source_stamp(path)
+        ):
+            save_stat_checkpoint(
+                store,
+                PRODUCER,
+                checkpoint_uri,
+                ADAPTER_VERSION,
+                {"db": [scan_started_ns, stamp]},
+            )
+    except (sqlite3.Error, OSError):
+        result["gaps"] += _record_gap(
+            store,
+            session.source_uri,
+            "conversation database unavailable, corrupt, or schema-incompatible; retry next scan",
+            dry_run=dry_run,
+        )
+        result["failed"] = 1
+    finally:
+        if con is not None:
+            con.close()
+
+
 def scan_session(
     store: EvidenceStore,
     session: Session,
     *,
     batch: str,
     dry_run: bool = False,
+    scan_started_ns: int | None = None,
 ) -> dict[str, int]:
+    if scan_started_ns is None:
+        scan_started_ns = time.time_ns()
     result = {
         "sessions": 1,
         "rows_read": 0,
@@ -632,159 +942,26 @@ def scan_session(
             (PRODUCER, session.source_uri + "#table=%"),
         ).fetchone()
         if prior:
-            result["gaps"] += _record_gap(
+            missing_gap = _record_gap(
                 store,
                 session.source_uri,
                 "previously checkpointed conversation database is missing",
                 dry_run=dry_run,
             )
-            result["failed"] = 1
+            result["gaps"] += missing_gap
+            result["failed"] = 1 if dry_run else missing_gap
     else:
-        con: sqlite3.Connection | None = None
-        try:
-            con = open_store_readonly(session)
-            present = {
-                str(row[0])
-                for row in con.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                )
-            }
-            missing = [table for table in TABLES if table not in present]
-            if missing:
-                raise sqlite3.DatabaseError("required Antigravity tables absent")
-            source_events = {
-                str(row[0])
-                for row in store.db.execute(
-                    "SELECT source_locator FROM event WHERE producer=? AND source_uri=?",
-                    (PRODUCER, session.source_uri),
-                )
-            }
-            for table in TABLES:
-                columns = _column_names(con, table)
-                pk_columns = _pk_names(con, table)
-                if not columns or not pk_columns:
-                    raise sqlite3.DatabaseError(f"unsupported {table} identity schema")
-                checkpoint_uri = _table_checkpoint_uri(session, table)
-                checkpoint = (
-                    None if dry_run else store.checkpoint(PRODUCER, checkpoint_uri)
-                )
-                previous: dict[str, Any] = {}
-                if checkpoint is not None:
-                    try:
-                        previous = json.loads(checkpoint["source_fingerprint"])
-                    except (TypeError, ValueError):
-                        previous = {}
-                digest = hashlib.sha256()
-                count = 0
-                max_key = ""
-                quoted_columns = ",".join(
-                    '"' + name.replace('"', '""') + '"' for name in columns
-                )
-                ordering = ",".join(
-                    '"' + name.replace('"', '""') + '"' for name in pk_columns
-                )
-                cursor = con.execute(
-                    f'SELECT {quoted_columns} FROM "{table}" ORDER BY {ordering}'
-                )
-                for row in cursor:
-                    count += 1
-                    result["rows_read"] += 1
-                    row_bytes = canonical_row_bytes(table, columns, row)
-                    row_hash = hashlib.sha256(row_bytes).hexdigest()
-                    digest.update(bytes.fromhex(row_hash))
-                    primary_key = _primary_key(row, pk_columns)
-                    max_key = primary_key
-                    locator = f"{table}:row:{primary_key}:sha256:{row_hash}"
-                    if locator in source_events:
-                        result["skipped"] += 1
-                        continue
-                    try:
-                        projection, parsed, saw_blob = _row_projection(row, columns)
-                    except Exception:  # noqa: BLE001 - retain the unparsed raw row
-                        projection, parsed, saw_blob = "", False, True
-                    result["protobuf_parsed"] += int(parsed)
-                    result["unparsed"] += int(saw_blob and not parsed)
-                    raw = encode_row(table, columns, row, projection)
-                    sequence = (
-                        _as_int(row[pk_columns[0]])
-                        if isinstance(row[pk_columns[0]], int)
-                        else None
-                    )
-                    try:
-                        created = _put_event(
-                            store,
-                            session,
-                            locator,
-                            raw,
-                            event_type=f"{table}.row",
-                            batch=batch,
-                            dry_run=dry_run,
-                            source_seq=sequence,
-                        )
-                    except SourceMutated:
-                        result["gaps"] += _record_gap(
-                            store,
-                            session.source_uri,
-                            f"{table} event identity collision",
-                            from_locator=locator,
-                            dry_run=dry_run,
-                        )
-                        result["failed"] = 1
-                        continue
-                    if created:
-                        result["created"] += 1
-                    elif not dry_run:
-                        result["skipped"] += 1
-
-                old_count = _as_int(previous.get("count"))
-                if previous and (count < old_count or (old_count and not max_key)):
-                    result["gaps"] += _record_gap(
-                        store,
-                        session.source_uri,
-                        f"{table} rows shrank or were removed; retained events are not deleted",
-                        from_locator=f"count={old_count};max={previous.get('max_key', '')}",
-                        to_locator=f"count={count};max={max_key}",
-                        dry_run=dry_run,
-                    )
-                if not dry_run:
-                    fingerprint = json.dumps(
-                        {
-                            "count": count,
-                            "max_key": max_key,
-                            "sha256": digest.hexdigest(),
-                        },
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    )
-                    if (
-                        checkpoint is None
-                        or checkpoint["source_fingerprint"] != fingerprint
-                    ):
-                        store.set_checkpoint(
-                            PRODUCER,
-                            checkpoint_uri,
-                            source_fingerprint=fingerprint,
-                            committed_locator=f"count={count};max={max_key}",
-                            adapter_version=ADAPTER_VERSION,
-                        )
-            if not session.db_path.is_file():
-                raise sqlite3.OperationalError(
-                    "conversation database vanished mid-scan"
-                )
-        except (sqlite3.Error, OSError, PermissionError):
-            result["gaps"] += _record_gap(
-                store,
-                session.source_uri,
-                "conversation database unavailable, corrupt, or schema-incompatible; retry next scan",
-                dry_run=dry_run,
-            )
-            result["failed"] = 1
-        finally:
-            if con is not None:
-                con.close()
+        _scan_database(
+            store,
+            session,
+            batch=batch,
+            dry_run=dry_run,
+            scan_started_ns=scan_started_ns,
+            result=result,
+        )
 
     for key, value in _ingest_brain(
-        store, session, batch=batch, dry_run=dry_run
+        store, session, batch=batch, dry_run=dry_run, scan_started_ns=scan_started_ns
     ).items():
         result[key] = result.get(key, 0) + value
     return result
@@ -799,7 +976,8 @@ def scan(
     dry_run: bool = False,
     limit: int | None = None,
 ) -> dict[str, int]:
-    """Scan all or one allow-listed store; rows are hashed on each pass."""
+    """Scan all or one allow-listed store, hashing rows of changed databases."""
+    scan_started_ns = time.time_ns()
     totals = {
         "sessions": 0,
         "rows_read": 0,
@@ -835,7 +1013,13 @@ def scan(
         sessions = sessions[: max(0, limit)]
     batch = batch or f"{PRODUCER}:{now_iso()}"
     for session in sessions:
-        current = scan_session(store, session, batch=batch, dry_run=dry_run)
+        current = scan_session(
+            store,
+            session,
+            batch=batch,
+            dry_run=dry_run,
+            scan_started_ns=scan_started_ns,
+        )
         for key in totals:
             totals[key] += current.get(key, 0)
     totals["blobs_read"] = totals["rows_read"]
@@ -844,7 +1028,7 @@ def scan(
         present_sources = {session.source_uri for session in sessions}
         prefixes = tuple(f"agy://{name}/" for name in selected)
         checkpoints = store.db.execute(
-            "SELECT DISTINCT source_uri FROM ingest_checkpoint WHERE producer=?",
+            "SELECT source_uri FROM ingest_checkpoint WHERE producer=? AND source_uri LIKE '%#table=%'",
             (PRODUCER,),
         ).fetchall()
         checked_missing: set[str] = set()
@@ -856,12 +1040,13 @@ def scan(
             if base_uri in checked_missing:
                 continue
             checked_missing.add(base_uri)
-            totals["gaps"] += _record_gap(
+            missing_gap = _record_gap(
                 store,
                 base_uri,
                 "previously checkpointed conversation database is no longer present",
             )
-            totals["failed"] = 1
+            totals["gaps"] += missing_gap
+            totals["failed"] = max(totals["failed"], missing_gap)
     return totals
 
 
