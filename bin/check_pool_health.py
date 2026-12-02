@@ -76,15 +76,25 @@ def pool_key(pool: dict) -> str:
 
 
 def verdict(pool: dict) -> str:
-    """'usable', 'quota' (spent, resets), or 'broken' (card-shaped)."""
-    if pool.get("usable_now", True) and (pool.get("headroom_percent") or 0) > 0:
+    """'usable', 'quota' (waiting on a published reset), or 'broken' (card-shaped).
+
+    A pool below its floor but WITH an `available_at` is a waiting state, not a payment
+    problem: codex's weekly quota sits at 3% against a 5% floor until 2026-12-06, and calling
+    that "broken" sends a human to hunt a card that is fine (Dann 12, 2026-12-02).
+    """
+    headroom = pool.get("headroom_percent")
+    floor = pool.get("floor_percent")
+    above_floor = headroom is None or floor is None or headroom > floor
+    if pool.get("usable_now", True) and (headroom or 0) > 0 and above_floor:
         return "usable"
     reason = str(pool.get("reason") or "").lower()
     if any(hint in reason for hint in AUTH_HINTS):
         return "broken"
     if pool.get("available_at"):
         return "quota"
-    return "broken"
+    if not above_floor and pool.get("available_at") is None:
+        return "broken"
+    return "quota" if pool.get("available_at") else "broken"
 
 
 def survey(report: dict) -> dict[str, dict]:
@@ -94,6 +104,7 @@ def survey(report: dict) -> dict[str, dict]:
             if not isinstance(pool, dict):
                 continue
             out[pool_key(pool)] = {
+                "pool_id": pool.get("pool_id"),
                 "provider": pool.get("provider"),
                 "account": pool.get("account"),
                 "usable": verdict(pool),
@@ -139,7 +150,21 @@ def summary(current: dict) -> str:
     line = f"{len(usable)}/{len(every)} pools usable"
     if lowest is not None:
         line += f" (lowest {lowest:.0f}%)"
-    broken = sorted(f"{p['provider']}/{p['account']}" for p in every if p["usable"] == "broken")
+    # Name the POOL, not just the account: one account can hold several pools (codex has a
+    # weekly quota that resets and an API-credit pool that does not), and calling the account
+    # "broken" sent a reader looking for a payment problem that did not exist.
+    broken = sorted(
+        f"{p['provider']}/{p['account']}:{(p.get('pool_id') or '?').split(':')[-1]}"
+        f"({p.get('reason') or 'no reason'}{'' if p.get('available_at') else ', no reset'})"
+        for p in every if p["usable"] == "broken"
+    )
+    waiting = sorted(
+        f"{p['provider']}/{p['account']}:{(p.get('pool_id') or '?').split(':')[-1]}"
+        f"(resets {str(p.get('available_at'))[:10]})"
+        for p in every if p["usable"] == "quota"
+    )
+    if waiting:
+        line += "; waiting on a reset: " + ", ".join(waiting[:4])
     if broken:
         shown = broken[:6]
         line += "; broken: " + ", ".join(shown)
