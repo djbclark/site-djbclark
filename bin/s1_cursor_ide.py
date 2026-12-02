@@ -657,6 +657,9 @@ def _scan_database(
             )
         if not path.is_file():
             raise sqlite3.OperationalError("state.vscdb vanished mid-scan")
+        # Take the final raw file stamp once SQLite releases its locks.
+        con.close()
+        con = None
         if (
             not dry_run
             and not result["failed"]

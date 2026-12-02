@@ -244,7 +244,7 @@ class TestAgyEncodingAndIngest(AgyTestCase):
                 sqlite3, "connect", side_effect=AssertionError("SQLite opened")
             ),
             mock.patch.object(
-                Path, "read_bytes", side_effect=AssertionError("content read")
+                adapter, "_read_brain_file", side_effect=AssertionError("content read")
             ),
             mock.patch.object(
                 adapter, "_put_event", side_effect=AssertionError("event written")
@@ -304,6 +304,34 @@ class TestAgyEncodingAndIngest(AgyTestCase):
         self.assertEqual((second["failed"], second["gaps"]), (0, 0))
         self.assertEqual(self.store.stats()["events"], 7)
 
+    def test_database_modified_during_scan_does_not_seed_fast_checkpoint(self) -> None:
+        probe = adapter.sqlite_source_stamp
+        db = self.session.db_path
+        probes = 0
+
+        def change_before_final_stamp(path):
+            nonlocal probes
+            probes += 1
+            if probes == 2:
+                with closing(sqlite3.connect(db)) as writer, writer:
+                    writer.execute("UPDATE steps SET status=4")
+            return probe(path)
+
+        with mock.patch.object(
+            adapter, "sqlite_source_stamp", side_effect=change_before_final_stamp
+        ):
+            self.assertEqual(self.scan()["created"], 7)
+        self.assertEqual(probes, 2)
+        self.assertIsNone(self.store.checkpoint("agy", self.session.source_uri + "#db"))
+        self.assertEqual(self.scan()["created"], 1)
+
+    def test_dry_run_reports_previously_checkpointed_meta_only_session(self) -> None:
+        self.scan()
+        self.session.db_path.unlink()
+        self.session.db_path.with_suffix(".meta").write_bytes(b"fixture metadata")
+        result = self.scan(dry_run=True)
+        self.assertEqual((result["failed"], result["gaps"]), (1, 0))
+
     def test_duplicate_uuid_across_stores_has_distinct_sources(self) -> None:
         other = self.make_session("acp", self.session_id)
         first = self.scan(store_filter="cli")
@@ -321,6 +349,8 @@ class TestAgyEncodingAndIngest(AgyTestCase):
         )
 
     def test_dry_run_does_not_write_events_gaps_or_checkpoints(self) -> None:
+        self.session.brain_root.mkdir(parents=True)
+        (self.session.brain_root / "notes.md").write_bytes(b"dry-run artifact")
         before = {
             "events": self.store.stats()["events"],
             "gaps": self.store.stats()["gaps"],
@@ -381,6 +411,27 @@ class TestAgyAllowLists(AgyTestCase):
         ):
             self.scan()
         self.assertNotIn(token_path, opened)
+
+    def test_brain_artifact_changed_to_symlink_after_discovery_is_refused(self) -> None:
+        brain = self.session.brain_root
+        brain.mkdir(parents=True)
+        artifact = brain / "notes.md"
+        artifact.write_bytes(b"allowed artifact")
+        sensitive = brain / "access_token.md"
+        sensitive.write_bytes(b"synthetic token must not be read")
+        original_read = adapter._read_brain_file
+
+        def replace_before_read(path):
+            path.unlink()
+            path.symlink_to(sensitive)
+            return original_read(path)
+
+        with mock.patch.object(
+            adapter, "_read_brain_file", side_effect=replace_before_read
+        ):
+            result = self.scan()
+        self.assertEqual(result["brain_files"], 0)
+        self.assertEqual(result["gaps"], 1)
 
     def test_brain_extension_size_and_sensitive_name_allow_list(self) -> None:
         brain = self.session.brain_root

@@ -630,6 +630,19 @@ def _brain_files(session: Session) -> list[Path]:
     return out
 
 
+def _read_brain_file(path: Path) -> bytes | None:
+    with os.fdopen(
+        os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+    ) as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise PermissionError("brain artifact is not a regular file")
+        if info.st_size > MAX_BRAIN_FILE_BYTES:
+            return None
+        raw = source.read(MAX_BRAIN_FILE_BYTES + 1)
+        return raw if len(raw) <= MAX_BRAIN_FILE_BYTES else None
+
+
 def _ingest_brain(
     store: EvidenceStore,
     session: Session,
@@ -660,27 +673,31 @@ def _ingest_brain(
                 dry_run=dry_run,
             )
             continue
-        if info.st_size > MAX_BRAIN_FILE_BYTES:
-            result["gaps"] += _record_gap(
-                store,
-                session.source_uri,
-                "allow-listed brain artifact exceeds size cap",
-                from_locator=relative,
-                dry_run=dry_run,
-            )
-            continue
         stamp = file_stamp(info)
-        if checkpoint_matches(previous.get(relative), stamp, info.st_mtime_ns):
+        if info.st_size <= MAX_BRAIN_FILE_BYTES and checkpoint_matches(
+            previous.get(relative), stamp, info.st_mtime_ns
+        ):
             current[relative] = previous[relative]
             result["skipped"] += 1
             continue
         try:
-            raw = path.read_bytes()
+            raw = (
+                _read_brain_file(path) if info.st_size <= MAX_BRAIN_FILE_BYTES else None
+            )
         except OSError:
             result["gaps"] += _record_gap(
                 store,
                 session.source_uri,
                 "allow-listed brain artifact unavailable",
+                dry_run=dry_run,
+            )
+            continue
+        if raw is None:
+            result["gaps"] += _record_gap(
+                store,
+                session.source_uri,
+                "allow-listed brain artifact exceeds size cap",
+                from_locator=relative,
                 dry_run=dry_run,
             )
             continue
@@ -862,6 +879,9 @@ def _scan_database(
                     )
         if not path.is_file():
             raise sqlite3.OperationalError("conversation database vanished mid-scan")
+        # Closing any raw fd on the database can release SQLite’s POSIX locks.
+        con.close()
+        con = None
         if (
             not dry_run
             and not result["failed"]
@@ -929,7 +949,7 @@ def scan_session(
                 dry_run=dry_run,
             )
             result["gaps"] += missing_gap
-            result["failed"] = missing_gap
+            result["failed"] = 1 if dry_run else missing_gap
     else:
         _scan_database(
             store,
