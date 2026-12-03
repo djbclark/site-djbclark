@@ -240,6 +240,9 @@
       export PATH=/home/djbclark/.local/bin:"$PATH"
       export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
       export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/agent-session-bus/bus
+      export ANDROID_SDK_ROOT=/home/djbclark/Android/Sdk
+      export ANDROID_HOME=/home/djbclark/Android/Sdk
+      export PATH="$ANDROID_SDK_ROOT/platform-tools:$ANDROID_SDK_ROOT/cmdline-tools/latest/bin:$PATH"
     fi
   '';
   # One D-Bus session bus for the agents. Without a login session an agent that looks up a keyring
