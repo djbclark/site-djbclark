@@ -792,7 +792,7 @@ class EmptyConversationDatabase(sqlite3.DatabaseError):
 
 # Bound the transient buffer allocated by SQLite and copied by Python.
 MAX_SNAPSHOT_BYTES = 512 * 1024 * 1024
-ROW_CHECKPOINT_VERSION = 2
+ROW_CHECKPOINT_VERSION = 3
 
 
 def _sqlite_snapshot(con: sqlite3.Connection) -> memoryview | None:
@@ -823,13 +823,14 @@ def _sqlite_varint(page: memoryview, offset: int) -> tuple[int, int]:
 
 def _leaf_cells(
     page: memoryview, offset: int, count: int
-) -> list[tuple[str, str, int, int]]:
+) -> tuple[list[tuple[str, str, int, int]], int]:
     """Read rowids and local record bytes from an ordinary table leaf."""
     if page[offset] != 0x0D:
         raise sqlite3.DatabaseError("invalid SQLite table leaf page")
     if offset + 8 + 2 * count > len(page):
         raise sqlite3.DatabaseError("invalid SQLite table leaf cell count")
     cells = []
+    bytes_hashed = 0
     for pointer in range(offset + 8, offset + 8 + 2 * count, 2):
         cell = int.from_bytes(page[pointer : pointer + 2], "big")
         size, rowid_offset = _sqlite_varint(page, cell)
@@ -851,13 +852,14 @@ def _leaf_cells(
         overflow = int.from_bytes(page[end : end + 4], "big") if remaining else 0
         local_hash = hashlib.sha256(page[start:end]).hexdigest()
         cells.append((str(rowid), local_hash, overflow, remaining))
-    return cells
+        bytes_hashed += local
+    return cells, bytes_hashed
 
 
 def _table_page_proof(
     con: sqlite3.Connection, image: memoryview, table: str, previous: dict
-) -> dict:
-    """Map logical rowids to local payload and overflow page digests."""
+) -> tuple[dict, int]:
+    """Map rowids to local payload and overflow page digests."""
     page_size = int.from_bytes(image[16:18], "big")
     if page_size == 1:
         page_size = 65536
@@ -867,6 +869,7 @@ def _table_page_proof(
     rows: dict[str, list[str]] = {}
     leaves = {}
     used_pages = set()
+    bytes_hashed = 0
 
     def read_page(page_no: int) -> memoryview:
         start = (page_no - 1) * page_size
@@ -888,11 +891,15 @@ def _table_page_proof(
         page = read_page(page_no)
         page_key = str(page_no)
         page_hash = hashlib.sha256(page).hexdigest()
+        bytes_hashed += len(page)
         old = old_leaves.get(page_key)
         if old and old[0] == page_hash and len(old[1]) == cell_count:
             cells = old[1]
         else:
-            cells = _leaf_cells(page, 100 if page_no == 1 else 0, cell_count)
+            cells, local_bytes = _leaf_cells(
+                page, 100 if page_no == 1 else 0, cell_count
+            )
+            bytes_hashed += local_bytes
         leaves[page_key] = [page_hash, cells]
         for rowid, local, overflow, remaining in cells:
             if rowid in rows:
@@ -905,6 +912,7 @@ def _table_page_proof(
                     overflow = int.from_bytes(page[:4], "big")
                     payload = min(usable - 4, remaining)
                     digest.update(page[4 : 4 + payload])
+                    bytes_hashed += payload
                     remaining -= payload
                 signature.append(digest.hexdigest())
             if overflow:
@@ -912,7 +920,11 @@ def _table_page_proof(
             rows[rowid] = signature
     if len(rows) != con.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]:
         raise sqlite3.DatabaseError("SQLite table page proof disagrees with row count")
-    return {"version": ROW_CHECKPOINT_VERSION, "leaves": leaves, "rows": rows}
+    return {
+        "version": ROW_CHECKPOINT_VERSION,
+        "leaves": leaves,
+        "rows": rows,
+    }, bytes_hashed
 
 
 def _quoted(name: str) -> str:
@@ -928,6 +940,8 @@ def _changed_sqlite_rows(
     changed: list[str] | None,
 ):
     selected = ",".join(map(_quoted, columns))
+    if rowid_alias is not None:
+        selected += f",{rowid_alias}"
     ordering = ",".join(map(_quoted, pk_columns))
     select = f'SELECT {selected} FROM "{table}"'
     if changed is None:
@@ -965,15 +979,19 @@ def _scan_database(
                 return
         con = open_store_readonly(session)
         con.execute("BEGIN")
-        present = dict(
-            con.execute("SELECT name,sql FROM sqlite_master WHERE type='table'")
-        )
+        schema = con.execute(
+            "SELECT name,sql,type FROM sqlite_master WHERE type IN ('table','view')"
+        ).fetchall()
+        present = {name: sql for name, sql, kind in schema if kind == "table"}
+        dbstat_shadowed = any(name.lower() == "dbstat" for name, _, _ in schema)
         missing = [table for table in TABLES if table not in present]
         if missing:
             if path.stat(follow_symlinks=False).st_size == 0:
                 raise EmptyConversationDatabase
             raise sqlite3.DatabaseError("required Antigravity tables absent")
-        image = _sqlite_snapshot(con) if stamp is not None else None
+        image = (
+            _sqlite_snapshot(con) if stamp is not None and not dbstat_shadowed else None
+        )
         rowid_tables = (
             {
                 row[1]
@@ -1000,8 +1018,23 @@ def _scan_database(
                         previous = value
                 except (TypeError, ValueError):
                     pass
-            if "schema" in previous and previous["schema"] != present[table]:
-                raise sqlite3.DatabaseError(f"changed {table} identity schema")
+            old_schema = previous.get("schema")
+            schema_changed = (
+                isinstance(old_schema, str) and old_schema != present[table]
+            )
+            if schema_changed:
+                change = _record_gap(
+                    store,
+                    session.source_uri,
+                    f"{table} schema changed; evidence capture continued",
+                    from_locator=hashlib.sha256(
+                        previous["schema"].encode()
+                    ).hexdigest(),
+                    to_locator=hashlib.sha256(present[table].encode()).hexdigest(),
+                    dry_run=dry_run,
+                )
+                result["gaps"] += change
+                result["failed"] = max(result["failed"], change)
             column_names = (
                 {
                     row[1].lower()
@@ -1019,8 +1052,10 @@ def _scan_database(
                 None,
             )
             proof = previous.get("pages", {})
+            old_row_keys = previous.get("row_keys", {})
             if not (
                 identity
+                and not schema_changed
                 and identity == previous.get("identity")
                 and schema_version == previous.get("schema_version")
                 and isinstance(proof, dict)
@@ -1028,24 +1063,35 @@ def _scan_database(
                 and isinstance(proof.get("rows"), dict)
                 and isinstance(proof.get("leaves"), dict)
                 and len(proof["rows"]) == previous.get("count")
+                and isinstance(old_row_keys, dict)
+                and old_row_keys.keys() == proof["rows"].keys()
             ):
                 proof = {}
             current = {}
             changed = None
+            row_keys: dict[str, str] = {}
+            keys: set[str] = set()
             if image is not None and table in rowid_tables and rowid_alias is not None:
-                current = _table_page_proof(con, image, table, proof)
+                current, bytes_hashed = _table_page_proof(con, image, table, proof)
+                result["proof_bytes_hashed"] += bytes_hashed
                 if proof:
-                    changed = [
-                        key
-                        for key, value in current["rows"].items()
-                        if proof["rows"].get(key) != value
-                    ]
-                    result["skipped"] += len(current["rows"]) - len(changed)
+                    changed = []
+                    for key, value in current["rows"].items():
+                        if proof["rows"].get(key) == value:
+                            row_keys[key] = old_row_keys[key]
+                        else:
+                            changed.append(key)
+                    result["skipped"] += len(row_keys)
             count = 0
             max_key = ""
             captured_all = True
             cursor = _changed_sqlite_rows(
-                con, table, columns, pk_columns, rowid_alias, changed
+                con,
+                table,
+                columns,
+                pk_columns,
+                rowid_alias if current else None,
+                changed,
             )
             for row in cursor:
                 count += 1
@@ -1053,6 +1099,9 @@ def _scan_database(
                 row_bytes = canonical_row_bytes(table, columns, row)
                 row_hash = hashlib.sha256(row_bytes).hexdigest()
                 primary_key = _primary_key(row, pk_columns)
+                keys.add(primary_key)
+                if current:
+                    row_keys[str(row[-1])] = primary_key
                 max_key = primary_key
                 locator = f"{table}:row:{primary_key}:sha256:{row_hash}"
                 if (
@@ -1111,6 +1160,7 @@ def _scan_database(
                     )
             if changed is not None:
                 count = len(current["rows"])
+                keys = set(row_keys.values())
                 pk = ",".join(map(_quoted, pk_columns))
                 descending = ",".join(f"{_quoted(name)} DESC" for name in pk_columns)
                 last = con.execute(
@@ -1118,27 +1168,25 @@ def _scan_database(
                 ).fetchone()
                 max_key = _primary_key(last, pk_columns) if last is not None else ""
             old_count = _as_int(previous.get("count"))
-            # INTEGER PRIMARY KEY aliases the rowid. Unlike a hidden rowid,
-            # this key also identifies the event, even when a delete is offset
-            # by an insert and the row count does not fall.
-            removed_key = changed is not None and (
-                len(pk_columns) == 1
-                and not any(
-                    row[3] == "pk"
-                    for row in con.execute(f'PRAGMA index_list("{table}")')
-                )
-                and proof["rows"].keys() - current["rows"].keys()
+            old_keys = previous.get("keys", [])
+            removed_keys = (
+                {key for key in old_keys if isinstance(key, str)} - keys
+                if isinstance(old_keys, list)
+                else set()
             )
-            if previous and (
-                count < old_count or (old_count and not max_key) or removed_key
-            ):
+            if previous and (count < old_count or removed_keys):
+                removed_digest = (
+                    hashlib.sha256(_json_bytes(sorted(removed_keys))).hexdigest()
+                    if removed_keys and count >= old_count
+                    else ""
+                )
                 gap = _record_gap(
                     store,
                     session.source_uri,
                     f"{table} rows shrank or were removed; retained events are not deleted",
                     from_locator=(
                         f"count={old_count};max={previous.get('max_key', '')}"
-                        + (f";removed={int(min(removed_key))}" if removed_key else "")
+                        + (f";removed={removed_digest}" if removed_digest else "")
                     ),
                     to_locator=f"count={count};max={max_key}",
                     dry_run=dry_run,
@@ -1153,7 +1201,9 @@ def _scan_database(
                         "schema": present[table],
                         "schema_version": schema_version,
                         "identity": identity,
+                        "keys": sorted(keys),
                         "pages": current,
+                        "row_keys": row_keys,
                     },
                     sort_keys=True,
                     separators=(",", ":"),
@@ -1242,6 +1292,7 @@ def scan_session(
     result = {
         "sessions": 1,
         "rows_read": 0,
+        "proof_bytes_hashed": 0,
         "files_read": 0,
         "brain_files": 0,
         "created": 0,
@@ -1293,11 +1344,12 @@ def scan(
     dry_run: bool = False,
     limit: int | None = None,
 ) -> dict[str, int]:
-    """Scan all or one allow-listed store, hashing rows of changed databases."""
+    """Scan the selected Antigravity stores using stat and SQLite page checkpoints."""
     scan_started_ns = time.time_ns()
     totals = {
         "sessions": 0,
         "rows_read": 0,
+        "proof_bytes_hashed": 0,
         "blobs_read": 0,
         "files_read": 0,
         "brain_files": 0,

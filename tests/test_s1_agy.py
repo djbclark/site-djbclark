@@ -569,16 +569,47 @@ class TestAgyEncodingAndIngest(AgyTestCase):
         self.assertEqual((result["rows_read"], result["created"]), (7, 0))
         self.assertEqual((result["failed"], result["gaps"]), (0, 0))
 
-    def test_source_dbstat_view_cannot_supply_page_proof(self) -> None:
+    def test_source_dbstat_name_collision_uses_full_sql(self) -> None:
+        self.assertEqual(self.scan()["created"], 7)
+        with closing(sqlite3.connect(self.session.db_path)) as writer:
+            for kind, ddl in (
+                ("VIEW", "CREATE VIEW DBStat AS SELECT 1"),
+                ("TABLE", "CREATE TABLE dbstat(name, pageno, ncell, pagetype)"),
+            ):
+                with self.subTest(kind=kind), writer:
+                    writer.execute(ddl)
+                    writer.execute("UPDATE steps SET status=status+1 WHERE idx=7")
+                result = self.scan()
+                self.assertEqual((result["rows_read"], result["created"]), (7, 1))
+                self.assertEqual((result["failed"], result["gaps"]), (0, 0))
+                self.assertEqual(result["proof_bytes_hashed"], 0)
+                with writer:
+                    writer.execute(f"DROP {kind} dbstat")
+
+    def test_compatible_schema_change_alerts_and_continues_capture(self) -> None:
         self.assertEqual(self.scan()["created"], 7)
         with closing(sqlite3.connect(self.session.db_path)) as writer, writer:
+            writer.execute("ALTER TABLE steps ADD COLUMN extra TEXT")
+            writer.execute("UPDATE gen_metadata SET size=99 WHERE idx=1")
+        first, repeat = self.scan(), self.scan()
+        self.assertEqual((first["failed"], first["gaps"], first["created"]), (1, 1, 2))
+        self.assertEqual(
+            (repeat["failed"], repeat["gaps"], repeat["created"]), (0, 0, 0)
+        )
+        self.assertEqual(self.store.stats()["events"], 9)
+
+    def test_unchanged_overflow_proof_bytes_are_reported_separately(self) -> None:
+        with closing(sqlite3.connect(self.session.db_path)) as writer, writer:
             writer.execute(
-                "CREATE VIEW dbstat AS SELECT 'steps' name, 2 pageno, 1 ncell, "
-                "'leaf' pagetype"
+                "UPDATE steps SET step_payload=zeroblob(1048576) WHERE idx=7"
             )
+        self.assertEqual(self.scan()["created"], 7)
+        with closing(sqlite3.connect(self.session.db_path)) as writer, writer:
+            writer.execute("INSERT INTO gen_metadata(idx) VALUES(2)")
         result = self.scan()
-        self.assertEqual((result["failed"], result["gaps"]), (1, 1))
-        self.assertEqual(self.store.stats()["events"], 7)
+        self.assertEqual((result["rows_read"], result["blobs_read"]), (1, 1))
+        self.assertGreaterEqual(result["proof_bytes_hashed"], 1048576)
+        self.assertEqual((result["failed"], result["gaps"]), (0, 0))
 
     def test_without_rowid_falls_back_to_full_sql(self) -> None:
         with closing(sqlite3.connect(self.session.db_path)) as writer, writer:
@@ -603,6 +634,39 @@ class TestAgyEncodingAndIngest(AgyTestCase):
             (repeat["failed"], repeat["gaps"], repeat["created"]), (0, 0, 0)
         )
         self.assertEqual(self.store.stats()["events"], 8)
+
+    def test_full_rescan_detects_same_count_key_removal(self) -> None:
+        initial = self.scan()
+        self.assertEqual(initial["created"], 7)
+        with closing(sqlite3.connect(self.session.db_path)) as writer, writer:
+            writer.execute("DELETE FROM steps WHERE idx=7")
+            writer.execute("INSERT INTO steps(idx, status) VALUES (8, 1)")
+            writer.execute("CREATE INDEX unrelated ON steps(status)")
+        first = self.scan()
+        self.assertEqual((first["failed"], first["gaps"], first["created"]), (1, 1, 1))
+        self.assertEqual(first["rows_read"], 7)
+        with closing(sqlite3.connect(self.session.db_path)) as writer, writer:
+            writer.execute("DROP TABLE steps")
+            writer.execute(STEPS_SCHEMA)
+            writer.execute("INSERT INTO steps(idx, status) VALUES (9, 1)")
+        second, repeat = self.scan(), self.scan()
+        self.assertEqual(
+            (second["failed"], second["gaps"], second["created"]), (1, 1, 1)
+        )
+        self.assertEqual(
+            (repeat["failed"], repeat["gaps"], repeat["created"]), (0, 0, 0)
+        )
+
+    def test_text_key_loss_with_unchanged_hidden_rowid(self) -> None:
+        self.assertEqual(self.scan()["created"], 7)
+        with closing(sqlite3.connect(self.session.db_path)) as writer, writer:
+            writer.execute("UPDATE trajectory_meta SET trajectory_id='different'")
+        first, repeat = self.scan(), self.scan()
+        self.assertEqual((first["failed"], first["gaps"], first["created"]), (1, 1, 1))
+        self.assertEqual(first["rows_read"], 1)
+        self.assertEqual(
+            (repeat["failed"], repeat["gaps"], repeat["created"]), (0, 0, 0)
+        )
 
     def test_steps_shrink_records_gap_without_deleting_events(self) -> None:
         self.scan()
