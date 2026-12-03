@@ -50,16 +50,20 @@ The former single grant `* -> * ip *` was split three ways, keeping all other ac
 
 1. `* -> *` on every TCP port except 3333 and 7263, plus all UDP and ICMP (grant `ip: "*"` means TCP, UDP and ICMP).
 2. `* -> ipset:all-but-mac` on tcp 7263 and 3333: the other Paseo daemons (vps-hub, get) stay reachable.
+   The vps-hub daemon is at `https://vps-hub.greyhound-sidemirror.ts.net:7263`.
    The ipset lists the tailnet ranges and the approved subnet and app-connector routes, minus the Mac;
    **add any newly approved subnet route to it.**
 3. `ipset:paseo-mac-clients -> ipset:mac` on tcp 7263 and 3333: this Mac, the operator's other Mac
    (`defeat`), the Paseo Android phones (s24, t2e, hd8, p7a) and the operator's Windows PC, IPv4 and IPv6.
-   Servers, bot VMs, connectors and other users' devices are left out (no Paseo client config of this Mac was
-   found on them). **A new client device of this daemon needs its two addresses added here.**
+   vps-hub is also in this set on IPv4 and IPv6. vps-primary remains deprecated and its deny tests still
+   cover both Mac ports. **A new client device of this daemon needs its two addresses added here.**
+   After the bigmac migration, check its Tailscale addresses and update both `ipset:mac` and
+   `ipset:paseo-mac-clients` if they change. D1.9a daemon password authentication still applies.
 
 The policy carries `tests` (allowed phones accept, vps-primary and another user's device deny, Funnel and ssh
 paths still accept), so the admin API rejects an edit that breaks them. The policy before and after, with
 their ETags, are in site-private `tailscale/2026-11-21/` (they name other people's devices, so never here).
+The vps-hub change and its ETags are in site-private `tailscale/2026-12-03/`.
 
 Roll back (restores the former `* -> *` policy; the token stays out of argv):
 

@@ -1,1 +1,1 @@
-/Users/djbclark/src/djbclark-ade/docs/skill-everywhere.md
+../../../src/djbclark-ade/docs/skill-everywhere.md
