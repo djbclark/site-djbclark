@@ -210,6 +210,7 @@
 
   systemd.tmpfiles.rules = [
     "d /var/lib/gradle-cache 0750 gradle-cache gradle-cache -"
+    "d /var/lib/aiuse-cookie-drop 0770 djbclark users -"
     # Scheduled clean-up (systemd-tmpfiles-clean.timer, daily), 2026-10-31: the agents' download caches on the
     # home volume (73% full) and /tmp. An entry goes when its mtime, atime and ctime are all older than the age,
     # so anything in use stays. NixOS's packaged rule is `q /tmp 1777 root root 10d`; this one (the earliest file
@@ -285,13 +286,14 @@
     environment.DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/agent-session-bus/bus";
   };
 
-  # One memory cap for Paseo and every agent it starts: the 4 GB host also runs the Gradle cache
-  # and Athena.
+  # Memory cap for Paseo and the agents it starts: vps-hub has 23 GiB RAM and runs
+  # multiple concurrent leads/workers plus Athena and the Gradle cache (the previous 3G cap
+  # inherited from vps-primary was full even idle and pushed 3.3 GiB into swap).
   systemd.slices.agents = {
     description = "Agent workspace (Paseo) and its agents";
     sliceConfig = {
-      MemoryHigh = "2816M";
-      MemoryMax = "3G";
+      MemoryHigh = "16G";
+      MemoryMax = "18G";
     };
   };
   systemd.services.paseo = {
