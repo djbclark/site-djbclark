@@ -300,6 +300,8 @@ hosts:
         note: "1Password local helper port (observed 127.0.0.1:39127); app-owned, not ours to allocate"
       - pattern: "rapportd"
         note: "macOS rapportd (Continuity) -- random high port per boot; observed 65309"
+      - pattern: "node_modules/vitest"
+        note: "Vitest workers running in-process test daemons (e.g. Paseo createTestPaseoDaemon / connected-hosts e2e) on ephemeral 127.0.0.1:0 loopback ports under bgrun"
 
   # E5: Intel Mac mini — same loopback LiteLLM port claim; host offline/unprovisioned
   # on the tailnet as of 2026-07-20. status planned until first successful apply.
