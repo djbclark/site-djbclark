@@ -112,4 +112,10 @@ focus: $focus"
 if [ -n "${HERMES_PING_DRY:-}" ]; then printf '%s\n' "$text"; exit 0; fi
 target="${HERMES_PING_TARGET:-$("$REPO_ROOT/bin/inbox-target" hermes-ping)}"
 target="${target:-telegram:838808636:44130}"
-exec "${HERMES_BIN:-$HOME/.local/bin/hermes}" send -t "$target" "$text"
+hermes_bin="${HERMES_BIN:-$HOME/.local/bin/hermes}"
+# On hosts with managed credentials, inject the token only for the send.
+if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] && command -v sudo-secretspec >/dev/null 2>&1 &&
+   ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?TELEGRAM_BOT_TOKEN[[:space:]]*=' "$HOME/.hermes/.env" 2>/dev/null; then
+  exec sudo-secretspec run --reason "hermes-ping" -- "$hermes_bin" send -t "$target" "$text"
+fi
+exec "$hermes_bin" send -t "$target" "$text"

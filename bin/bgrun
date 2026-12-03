@@ -183,7 +183,7 @@ if ! command -v ghead >/dev/null 2>&1; then ghead() { head "$@"; }; fi
 if ! command -v gtimeout >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
   gtimeout() { timeout "$@"; }
 fi
-if ! command -v sysctl >/dev/null 2>&1; then
+if [ "$(uname -s)" != Darwin ] || ! command -v sysctl >/dev/null 2>&1; then
   sysctl() {
     [ "$1" = "-n" ] || return 1
     case "$2" in
