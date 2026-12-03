@@ -69,6 +69,13 @@
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEctUwAnenMPBTnUER+av7j7Z79anThVkNt6Ymxz8fUQ djbclark-mac-vps-hub"
   ];
 
+  # Same dedicated Mac key already listed for root, so BatchMode login as
+  # djbclark works. Merges with the keys in modules/users.nix (the Mac
+  # id_ed25519 there is passphrase-protected and needs the agent).
+  users.users.djbclark.openssh.authorizedKeys.keys = [
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEctUwAnenMPBTnUER+av7j7Z79anThVkNt6Ymxz8fUQ djbclark-mac-vps-hub"
+  ];
+
   services.openssh = {
     enable = true;
     settings = {
