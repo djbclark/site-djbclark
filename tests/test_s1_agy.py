@@ -382,7 +382,13 @@ class TestAgyEncodingAndIngest(AgyTestCase):
             mock.patch.object(
                 adapter,
                 "file_stamp",
-                side_effect=lambda info: [info.st_mtime_ns, info.st_size],
+                side_effect=lambda info: [
+                    info.st_mtime_ns,
+                    info.st_size,
+                    0,
+                    info.st_dev,
+                    info.st_ino,
+                ],
             ),
         ):
             self.assertEqual(self.scan()["created"], 15)
@@ -400,7 +406,7 @@ class TestAgyEncodingAndIngest(AgyTestCase):
             result = self.scan()
         self.assertEqual(result["created"], 3)
         self.assertEqual(result["brain_files"], 1)
-        self.assertEqual(result["rows_read"], 14)
+        self.assertEqual(result["rows_read"], 2)
         self.assertEqual(result["failed"], 0)
 
     def test_missing_checkpointed_database_only_fails_when_gap_is_new(self) -> None:
@@ -477,6 +483,20 @@ class TestAgyEncodingAndIngest(AgyTestCase):
         }
         self.assertEqual(result["created"], 0)
         self.assertEqual(after, before)
+        self.scan()
+        checkpoints = self.store.db.execute(
+            "SELECT * FROM ingest_checkpoint ORDER BY source_uri"
+        ).fetchall()
+        with closing(sqlite3.connect(self.session.db_path)) as writer, writer:
+            writer.execute("UPDATE steps SET status=42 WHERE idx=7")
+        self.assertEqual(self.scan(dry_run=True)["created"], 0)
+        self.assertEqual(
+            self.store.db.execute(
+                "SELECT * FROM ingest_checkpoint ORDER BY source_uri"
+            ).fetchall(),
+            checkpoints,
+        )
+        self.assertEqual(self.scan()["created"], 1)
 
     def test_corrupt_database_records_gap_and_failure(self) -> None:
         self.session.db_path.write_bytes(b"synthetic invalid sqlite")
@@ -485,13 +505,114 @@ class TestAgyEncodingAndIngest(AgyTestCase):
         self.assertEqual(result["failed"], 1)
         self.assertGreaterEqual(self.store.stats()["gaps"], 1)
 
+    def test_append_only_reads_and_hashes_only_new_rows(self) -> None:
+        self.assertEqual(self.scan()["rows_read"], 7)
+        with closing(sqlite3.connect(self.session.db_path)) as writer, writer:
+            writer.executemany(
+                "INSERT INTO steps(idx, step_payload) VALUES(?, zeroblob(12000))",
+                [(idx,) for idx in range(8, 24)],
+            )
+        with mock.patch.object(
+            adapter, "canonical_row_bytes", wraps=adapter.canonical_row_bytes
+        ) as canonical:
+            result = self.scan()
+        self.assertEqual(result["rows_read"], 16)
+        self.assertEqual(result["blobs_read"], 16)
+        self.assertEqual(result["created"], 16)
+        self.assertEqual(canonical.call_count, 16)
+        self.assertEqual((result["failed"], result["gaps"]), (0, 0))
+
+    def test_update_to_old_overflow_page_is_captured_from_wal(self) -> None:
+        db = self.roots["ide"] / f"{uuid.uuid4()}.db"
+        self.create_db(db, wal=True)
+        self._wal_writer.execute(
+            "UPDATE steps SET step_payload=zeroblob(20000) WHERE idx=7"
+        )
+        self._wal_writer.commit()
+        self.assertEqual(self.scan()["created"], 14)
+        with self._wal_writer.blobopen("steps", "step_payload", 7) as blob:
+            blob.seek(12_000)
+            blob.write(b"overflow update")
+        self._wal_writer.commit()
+        result = self.scan()
+        self.assertEqual(result["rows_read"], 1)
+        self.assertEqual(result["created"], 1)
+        self.assertEqual((result["failed"], result["gaps"]), (0, 0))
+
+    def test_replacement_reads_all_rows_and_retains_existing_identity(self) -> None:
+        db = self.session.db_path
+        self.assertEqual(self.scan()["created"], 7)
+        replacement = db.with_suffix(".replacement")
+        self.create_db(replacement)
+        with closing(sqlite3.connect(replacement)) as writer, writer:
+            writer.execute("UPDATE steps SET status=42 WHERE idx=7")
+        os.replace(replacement, db)
+        result = self.scan()
+        self.assertEqual((result["rows_read"], result["created"]), (7, 1))
+        self.assertEqual((result["failed"], result["gaps"]), (0, 0))
+        self.assertEqual(self.store.stats()["events"], 8)
+
+    def test_truncated_checkpointed_database_fails_repeatedly(self) -> None:
+        self.assertEqual(self.scan()["created"], 7)
+        with self.session.db_path.open("r+b") as source:
+            source.truncate(512)
+        first, repeat = self.scan(), self.scan()
+        self.assertEqual((first["failed"], first["gaps"]), (1, 1))
+        self.assertEqual((repeat["failed"], repeat["gaps"]), (1, 0))
+        self.assertEqual(self.store.stats()["events"], 7)
+
+    def test_vacuum_rescans_and_deduplicates(self) -> None:
+        self.assertEqual(self.scan()["created"], 7)
+        with closing(sqlite3.connect(self.session.db_path)) as writer:
+            writer.execute("VACUUM")
+        result = self.scan()
+        self.assertEqual((result["rows_read"], result["created"]), (7, 0))
+        self.assertEqual((result["failed"], result["gaps"]), (0, 0))
+
+    def test_source_dbstat_view_cannot_supply_page_proof(self) -> None:
+        self.assertEqual(self.scan()["created"], 7)
+        with closing(sqlite3.connect(self.session.db_path)) as writer, writer:
+            writer.execute(
+                "CREATE VIEW dbstat AS SELECT 'steps' name, 2 pageno, 1 ncell, "
+                "'leaf' pagetype"
+            )
+        result = self.scan()
+        self.assertEqual((result["failed"], result["gaps"]), (1, 1))
+        self.assertEqual(self.store.stats()["events"], 7)
+
+    def test_without_rowid_falls_back_to_full_sql(self) -> None:
+        with closing(sqlite3.connect(self.session.db_path)) as writer, writer:
+            writer.execute("DROP TABLE steps")
+            writer.execute(STEPS_SCHEMA + " WITHOUT ROWID")
+            writer.execute("INSERT INTO steps(idx, status) VALUES (7, 0)")
+        self.assertEqual(self.scan()["created"], 7)
+        with closing(sqlite3.connect(self.session.db_path)) as writer, writer:
+            writer.execute("UPDATE steps SET status=42 WHERE idx=7")
+        result = self.scan()
+        self.assertEqual((result["rows_read"], result["created"]), (1, 1))
+        self.assertEqual((result["failed"], result["gaps"]), (0, 0))
+
+    def test_delete_with_constant_row_count_fails_once(self) -> None:
+        self.assertEqual(self.scan()["created"], 7)
+        with closing(sqlite3.connect(self.session.db_path)) as writer, writer:
+            writer.execute("DELETE FROM steps WHERE idx=7")
+            writer.execute("INSERT INTO steps(idx, status) VALUES (8, 1)")
+        first, repeat = self.scan(), self.scan()
+        self.assertEqual((first["failed"], first["gaps"], first["created"]), (1, 1, 1))
+        self.assertEqual(
+            (repeat["failed"], repeat["gaps"], repeat["created"]), (0, 0, 0)
+        )
+        self.assertEqual(self.store.stats()["events"], 8)
+
     def test_steps_shrink_records_gap_without_deleting_events(self) -> None:
         self.scan()
         event_count = self.store.stats()["events"]
         with sqlite3.connect(self.session.db_path) as con:
             con.execute("DELETE FROM steps WHERE idx=7")
         result = self.scan()
-        self.assertGreaterEqual(result["gaps"], 1)
+        self.assertEqual((result["failed"], result["gaps"]), (1, 1))
+        repeat = self.scan()
+        self.assertEqual((repeat["failed"], repeat["gaps"]), (0, 0))
         self.assertEqual(self.store.stats()["events"], event_count)
 
 

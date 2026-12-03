@@ -790,6 +790,158 @@ class EmptyConversationDatabase(sqlite3.DatabaseError):
     """A zero-byte source successfully opened as a SQLite database without schema."""
 
 
+# Bound the transient buffer allocated by SQLite and copied by Python.
+MAX_SNAPSHOT_BYTES = 512 * 1024 * 1024
+ROW_CHECKPOINT_VERSION = 2
+
+
+def _sqlite_snapshot(con: sqlite3.Connection) -> memoryview | None:
+    """Get pager bytes from the same read transaction as the SQL queries."""
+    if not hasattr(con, "serialize"):
+        return None
+    if not any(row[0] == "dbstat" for row in con.execute("PRAGMA module_list")):
+        return None
+    page_count = con.execute("PRAGMA page_count").fetchone()[0]
+    page_size = con.execute("PRAGMA page_size").fetchone()[0]
+    if page_count * page_size > MAX_SNAPSHOT_BYTES:
+        return None
+    return memoryview(con.serialize())
+
+
+def _sqlite_varint(page: memoryview, offset: int) -> tuple[int, int]:
+    value = 0
+    for shift in (7,) * 8 + (8,):
+        if offset >= len(page):
+            raise sqlite3.DatabaseError("truncated SQLite table cell varint")
+        byte = page[offset]
+        offset += 1
+        value = (value << shift) | (byte & ((1 << shift) - 1))
+        if byte < 128 or shift == 8:
+            return value, offset
+    raise AssertionError("SQLite varint exceeds nine bytes")
+
+
+def _leaf_cells(
+    page: memoryview, offset: int, count: int
+) -> list[tuple[str, str, int, int]]:
+    """Read rowids and local record bytes from an ordinary table leaf."""
+    if page[offset] != 0x0D:
+        raise sqlite3.DatabaseError("invalid SQLite table leaf page")
+    if offset + 8 + 2 * count > len(page):
+        raise sqlite3.DatabaseError("invalid SQLite table leaf cell count")
+    cells = []
+    for pointer in range(offset + 8, offset + 8 + 2 * count, 2):
+        cell = int.from_bytes(page[pointer : pointer + 2], "big")
+        size, rowid_offset = _sqlite_varint(page, cell)
+        rowid, start = _sqlite_varint(page, rowid_offset)
+        if rowid >= 1 << 63:
+            rowid -= 1 << 64
+        # SQLite file format §1.6.2, table b-tree leaf cell payload.
+        usable = len(page)
+        local = size
+        if size > usable - 35:
+            minimum = ((usable - 12) * 32 // 255) - 23
+            local = minimum + (size - minimum) % (usable - 4)
+            if local > usable - 35:
+                local = minimum
+        end = start + local
+        remaining = size - local
+        if cell < offset + 8 + 2 * count or end + (4 if remaining else 0) > usable:
+            raise sqlite3.DatabaseError("invalid SQLite table leaf cell payload")
+        overflow = int.from_bytes(page[end : end + 4], "big") if remaining else 0
+        local_hash = hashlib.sha256(page[start:end]).hexdigest()
+        cells.append((str(rowid), local_hash, overflow, remaining))
+    return cells
+
+
+def _table_page_proof(
+    con: sqlite3.Connection, image: memoryview, table: str, previous: dict
+) -> dict:
+    """Map logical rowids to local payload and overflow page digests."""
+    page_size = int.from_bytes(image[16:18], "big")
+    if page_size == 1:
+        page_size = 65536
+    reserved = image[20]
+    usable = page_size - reserved
+    old_leaves = previous.get("leaves", {})
+    rows: dict[str, list[str]] = {}
+    leaves = {}
+    used_pages = set()
+
+    def read_page(page_no: int) -> memoryview:
+        start = (page_no - 1) * page_size
+        if (
+            start < 0
+            or usable < 480
+            or start + page_size > len(image)
+            or page_no in used_pages
+        ):
+            raise sqlite3.DatabaseError("invalid or repeated SQLite table page")
+        used_pages.add(page_no)
+        return image[start : start + usable]
+
+    for page_no, cell_count in con.execute(
+        # A source table or view named dbstat must never supply the proof.
+        "SELECT pageno,ncell FROM main.dbstat('main') WHERE name=? AND pagetype='leaf'",
+        (table,),
+    ):
+        page = read_page(page_no)
+        page_key = str(page_no)
+        page_hash = hashlib.sha256(page).hexdigest()
+        old = old_leaves.get(page_key)
+        if old and old[0] == page_hash and len(old[1]) == cell_count:
+            cells = old[1]
+        else:
+            cells = _leaf_cells(page, 100 if page_no == 1 else 0, cell_count)
+        leaves[page_key] = [page_hash, cells]
+        for rowid, local, overflow, remaining in cells:
+            if rowid in rows:
+                raise sqlite3.DatabaseError("duplicate SQLite rowid in table pages")
+            signature = [local]
+            if remaining:
+                digest = hashlib.sha256()
+                while remaining:
+                    page = read_page(overflow)
+                    overflow = int.from_bytes(page[:4], "big")
+                    payload = min(usable - 4, remaining)
+                    digest.update(page[4 : 4 + payload])
+                    remaining -= payload
+                signature.append(digest.hexdigest())
+            if overflow:
+                raise sqlite3.DatabaseError("unexpected SQLite overflow page tail")
+            rows[rowid] = signature
+    if len(rows) != con.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]:
+        raise sqlite3.DatabaseError("SQLite table page proof disagrees with row count")
+    return {"version": ROW_CHECKPOINT_VERSION, "leaves": leaves, "rows": rows}
+
+
+def _quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _changed_sqlite_rows(
+    con: sqlite3.Connection,
+    table: str,
+    columns: list[str],
+    pk_columns: list[str],
+    rowid_alias: str | None,
+    changed: list[str] | None,
+):
+    selected = ",".join(map(_quoted, columns))
+    ordering = ",".join(map(_quoted, pk_columns))
+    select = f'SELECT {selected} FROM "{table}"'
+    if changed is None:
+        yield from con.execute(f"{select} ORDER BY {ordering}")
+        return
+    for offset in range(0, len(changed), 500):
+        keys = changed[offset : offset + 500]
+        parameters = ",".join("?" for _ in keys)
+        yield from con.execute(
+            f"{select} WHERE {rowid_alias} IN ({parameters}) ORDER BY {ordering}",
+            tuple(map(int, keys)),
+        )
+
+
 def _scan_database(
     store: EvidenceStore,
     session: Session,
@@ -803,6 +955,7 @@ def _scan_database(
     try:
         path = _checked_db_path(session)
         checkpoint_uri = session.source_uri + "#db"
+        stamp = None
         if not dry_run:
             stamp = sqlite_source_stamp(path)
             previous_source = load_stat_checkpoint(
@@ -811,22 +964,27 @@ def _scan_database(
             if sqlite_checkpoint_matches(previous_source, stamp):
                 return
         con = open_store_readonly(session)
-        present = {
-            str(row[0])
-            for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
+        con.execute("BEGIN")
+        present = dict(
+            con.execute("SELECT name,sql FROM sqlite_master WHERE type='table'")
+        )
         missing = [table for table in TABLES if table not in present]
         if missing:
             if path.stat(follow_symlinks=False).st_size == 0:
                 raise EmptyConversationDatabase
             raise sqlite3.DatabaseError("required Antigravity tables absent")
-        source_events = {
-            str(row[0])
-            for row in store.db.execute(
-                "SELECT source_locator FROM event WHERE producer=? AND source_uri=?",
-                (PRODUCER, session.source_uri),
-            )
-        }
+        image = _sqlite_snapshot(con) if stamp is not None else None
+        rowid_tables = (
+            {
+                row[1]
+                for row in con.execute("PRAGMA table_list")
+                if row[0] == "main" and row[2] == "table" and not row[4]
+            }
+            if image is not None
+            else set()
+        )
+        schema_version = con.execute("PRAGMA schema_version").fetchone()[0]
+        identity = stamp[0][3:] if stamp is not None else []
         for table in TABLES:
             columns = _column_names(con, table)
             pk_columns = _pk_names(con, table)
@@ -837,31 +995,73 @@ def _scan_database(
             previous: dict[str, Any] = {}
             if checkpoint is not None:
                 try:
-                    previous = json.loads(checkpoint["source_fingerprint"])
+                    value = json.loads(checkpoint["source_fingerprint"])
+                    if isinstance(value, dict):
+                        previous = value
                 except (TypeError, ValueError):
-                    previous = {}
-            digest = hashlib.sha256()
+                    pass
+            if "schema" in previous and previous["schema"] != present[table]:
+                raise sqlite3.DatabaseError(f"changed {table} identity schema")
+            column_names = (
+                {
+                    row[1].lower()
+                    for row in con.execute(f'PRAGMA table_xinfo("{table}")')
+                }
+                if table in rowid_tables
+                else set()
+            )
+            rowid_alias = next(
+                (
+                    name
+                    for name in ("_rowid_", "rowid", "oid")
+                    if name not in column_names
+                ),
+                None,
+            )
+            proof = previous.get("pages", {})
+            if not (
+                identity
+                and identity == previous.get("identity")
+                and schema_version == previous.get("schema_version")
+                and isinstance(proof, dict)
+                and proof.get("version") == ROW_CHECKPOINT_VERSION
+                and isinstance(proof.get("rows"), dict)
+                and isinstance(proof.get("leaves"), dict)
+                and len(proof["rows"]) == previous.get("count")
+            ):
+                proof = {}
+            current = {}
+            changed = None
+            if image is not None and table in rowid_tables and rowid_alias is not None:
+                current = _table_page_proof(con, image, table, proof)
+                if proof:
+                    changed = [
+                        key
+                        for key, value in current["rows"].items()
+                        if proof["rows"].get(key) != value
+                    ]
+                    result["skipped"] += len(current["rows"]) - len(changed)
             count = 0
             max_key = ""
-            quoted_columns = ",".join(
-                '"' + name.replace('"', '""') + '"' for name in columns
-            )
-            ordering = ",".join(
-                '"' + name.replace('"', '""') + '"' for name in pk_columns
-            )
-            cursor = con.execute(
-                f'SELECT {quoted_columns} FROM "{table}" ORDER BY {ordering}'
+            captured_all = True
+            cursor = _changed_sqlite_rows(
+                con, table, columns, pk_columns, rowid_alias, changed
             )
             for row in cursor:
                 count += 1
                 result["rows_read"] += 1
                 row_bytes = canonical_row_bytes(table, columns, row)
                 row_hash = hashlib.sha256(row_bytes).hexdigest()
-                digest.update(bytes.fromhex(row_hash))
                 primary_key = _primary_key(row, pk_columns)
                 max_key = primary_key
                 locator = f"{table}:row:{primary_key}:sha256:{row_hash}"
-                if locator in source_events:
+                if (
+                    store.db.execute(
+                        "SELECT 1 FROM event WHERE producer=? AND source_uri=? AND source_locator=?",
+                        (PRODUCER, session.source_uri, locator),
+                    ).fetchone()
+                    is not None
+                ):
                     result["skipped"] += 1
                     continue
                 try:
@@ -896,28 +1096,64 @@ def _scan_database(
                         dry_run=dry_run,
                     )
                     result["failed"] = 1
+                    captured_all = False
                     continue
                 if created:
                     result["created"] += 1
                 elif not dry_run:
                     result["skipped"] += 1
 
+            if current:
+                expected = len(current["rows"]) if changed is None else len(changed)
+                if count != expected:
+                    raise sqlite3.DatabaseError(
+                        f"{table} page proof disagrees with SQL"
+                    )
+            if changed is not None:
+                count = len(current["rows"])
+                pk = ",".join(map(_quoted, pk_columns))
+                descending = ",".join(f"{_quoted(name)} DESC" for name in pk_columns)
+                last = con.execute(
+                    f'SELECT {pk} FROM "{table}" ORDER BY {descending} LIMIT 1'
+                ).fetchone()
+                max_key = _primary_key(last, pk_columns) if last is not None else ""
             old_count = _as_int(previous.get("count"))
-            if previous and (count < old_count or (old_count and not max_key)):
-                result["gaps"] += _record_gap(
+            # INTEGER PRIMARY KEY aliases the rowid. Unlike a hidden rowid,
+            # this key also identifies the event, even when a delete is offset
+            # by an insert and the row count does not fall.
+            removed_key = changed is not None and (
+                len(pk_columns) == 1
+                and not any(
+                    row[3] == "pk"
+                    for row in con.execute(f'PRAGMA index_list("{table}")')
+                )
+                and proof["rows"].keys() - current["rows"].keys()
+            )
+            if previous and (
+                count < old_count or (old_count and not max_key) or removed_key
+            ):
+                gap = _record_gap(
                     store,
                     session.source_uri,
                     f"{table} rows shrank or were removed; retained events are not deleted",
-                    from_locator=f"count={old_count};max={previous.get('max_key', '')}",
+                    from_locator=(
+                        f"count={old_count};max={previous.get('max_key', '')}"
+                        + (f";removed={int(min(removed_key))}" if removed_key else "")
+                    ),
                     to_locator=f"count={count};max={max_key}",
                     dry_run=dry_run,
                 )
-            if not dry_run:
+                result["gaps"] += gap
+                result["failed"] = max(result["failed"], gap)
+            if not dry_run and captured_all:
                 fingerprint = json.dumps(
                     {
                         "count": count,
                         "max_key": max_key,
-                        "sha256": digest.hexdigest(),
+                        "schema": present[table],
+                        "schema_version": schema_version,
+                        "identity": identity,
+                        "pages": current,
                     },
                     sort_keys=True,
                     separators=(",", ":"),
