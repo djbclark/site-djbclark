@@ -35,6 +35,7 @@ import sqlite3
 import stat
 import sys
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -966,6 +967,7 @@ def _scan_database(
     result: dict[str, int],
 ) -> None:
     con: sqlite3.Connection | None = None
+    row_iterator = None
     try:
         path = _checked_db_path(session)
         checkpoint_uri = session.source_uri + "#db"
@@ -1070,7 +1072,7 @@ def _scan_database(
             current = {}
             changed = None
             row_keys: dict[str, str] = {}
-            keys: set[str] = set()
+            keys: Counter[str] = Counter()
             if image is not None and table in rowid_tables and rowid_alias is not None:
                 current, bytes_hashed = _table_page_proof(con, image, table, proof)
                 result["proof_bytes_hashed"] += bytes_hashed
@@ -1085,7 +1087,7 @@ def _scan_database(
             count = 0
             max_key = ""
             captured_all = True
-            cursor = _changed_sqlite_rows(
+            row_iterator = _changed_sqlite_rows(
                 con,
                 table,
                 columns,
@@ -1093,13 +1095,13 @@ def _scan_database(
                 rowid_alias if current else None,
                 changed,
             )
-            for row in cursor:
+            for row in row_iterator:
                 count += 1
                 result["rows_read"] += 1
                 row_bytes = canonical_row_bytes(table, columns, row)
                 row_hash = hashlib.sha256(row_bytes).hexdigest()
                 primary_key = _primary_key(row, pk_columns)
-                keys.add(primary_key)
+                keys[primary_key] += 1
                 if current:
                     row_keys[str(row[-1])] = primary_key
                 max_key = primary_key
@@ -1152,6 +1154,7 @@ def _scan_database(
                 elif not dry_run:
                     result["skipped"] += 1
 
+            row_iterator = None
             if current:
                 expected = len(current["rows"]) if changed is None else len(changed)
                 if count != expected:
@@ -1160,7 +1163,7 @@ def _scan_database(
                     )
             if changed is not None:
                 count = len(current["rows"])
-                keys = set(row_keys.values())
+                keys = Counter(row_keys.values())
                 pk = ",".join(map(_quoted, pk_columns))
                 descending = ",".join(f"{_quoted(name)} DESC" for name in pk_columns)
                 last = con.execute(
@@ -1170,13 +1173,15 @@ def _scan_database(
             old_count = _as_int(previous.get("count"))
             old_keys = previous.get("keys", [])
             removed_keys = (
-                {key for key in old_keys if isinstance(key, str)} - keys
+                Counter(key for key in old_keys if isinstance(key, str)) - keys
                 if isinstance(old_keys, list)
-                else set()
+                else Counter()
             )
             if previous and (count < old_count or removed_keys):
                 removed_digest = (
-                    hashlib.sha256(_json_bytes(sorted(removed_keys))).hexdigest()
+                    hashlib.sha256(
+                        _json_bytes(sorted(removed_keys.items()))
+                    ).hexdigest()
                     if removed_keys and count >= old_count
                     else ""
                 )
@@ -1201,7 +1206,7 @@ def _scan_database(
                         "schema": present[table],
                         "schema_version": schema_version,
                         "identity": identity,
-                        "keys": sorted(keys),
+                        "keys": sorted(keys.elements()),
                         "pages": current,
                         "row_keys": row_keys,
                     },
@@ -1275,8 +1280,12 @@ def _scan_database(
             )
             result["failed"] = 1
     finally:
-        if con is not None:
-            con.close()
+        try:
+            if row_iterator is not None:
+                row_iterator.close()
+        finally:
+            if con is not None:
+                con.close()
 
 
 def scan_session(

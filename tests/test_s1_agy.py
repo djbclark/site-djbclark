@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import gc
 import os
 import sqlite3
 import sys
@@ -667,6 +668,50 @@ class TestAgyEncodingAndIngest(AgyTestCase):
         self.assertEqual(
             (repeat["failed"], repeat["gaps"], repeat["created"]), (0, 0, 0)
         )
+
+    def check_nullable_key_removal(self, *, force_full: bool) -> None:
+        db = self.session.db_path
+        with closing(sqlite3.connect(db)) as writer, writer:
+            writer.executemany(
+                "INSERT INTO trajectory_meta VALUES(NULL, ?, 1, 1)",
+                [("old",), ("retained",)],
+            )
+        self.assertEqual(self.scan()["created"], 9)
+        with closing(sqlite3.connect(db)) as writer, writer:
+            writer.execute("DELETE FROM trajectory_meta WHERE cascade_id='old'")
+            writer.execute("INSERT INTO trajectory_meta VALUES('new', 'new', 1, 1)")
+            if force_full:
+                writer.execute("CREATE INDEX unrelated ON trajectory_meta(source)")
+        first, repeat = self.scan(), self.scan()
+        self.assertEqual(first["rows_read"], 9 if force_full else 1)
+        self.assertEqual((first["failed"], first["gaps"], first["created"]), (1, 1, 1))
+        self.assertEqual(
+            (repeat["failed"], repeat["gaps"], repeat["created"]), (0, 0, 0)
+        )
+        self.assertEqual(self.store.stats()["events"], 10)
+
+    def test_nullable_key_removal_alerts_once_incrementally(self) -> None:
+        self.check_nullable_key_removal(force_full=False)
+
+    def test_nullable_key_removal_alerts_once_on_full_scan(self) -> None:
+        self.check_nullable_key_removal(force_full=True)
+
+    def test_failed_write_closes_iterator_before_connection(self) -> None:
+        self.assertEqual(self.scan()["created"], 7)
+        with closing(sqlite3.connect(self.session.db_path)) as writer, writer:
+            writer.execute("UPDATE steps SET status=77 WHERE idx=7")
+        with mock.patch.object(sys, "unraisablehook") as unraisable:
+            with mock.patch.object(
+                adapter,
+                "_put_event",
+                side_effect=sqlite3.OperationalError("write failed"),
+            ) as put_event:
+                first = self.scan()
+            put_event.reset_mock(side_effect=True)
+            gc.collect()
+            unraisable.assert_not_called()
+        self.assertEqual((first["failed"], first["gaps"], first["created"]), (1, 1, 0))
+        self.assertEqual(self.scan()["created"], 1)
 
     def test_steps_shrink_records_gap_without_deleting_events(self) -> None:
         self.scan()
