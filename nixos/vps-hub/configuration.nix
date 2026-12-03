@@ -157,10 +157,30 @@
   };
 
   # nodejs_24: `npm install -g` scripts of the agents start with `#!/usr/bin/env node`.
+  # Dev tools for the projects with live agents (2026-12-03). Hub only; the shared
+  # slim set in modules/packages.nix stays as it is. Swift and Xcode (CodexBar) and
+  # the Android SDK (plektra, shizuku) are Mac builds and are not here.
   environment.systemPackages = [
     pkgs.vim
     pkgs.python3
     pkgs.nodejs_24
+    pkgs.just
+    pkgs.rustc
+    pkgs.cargo
+    pkgs.go
+    pkgs.jdk
+    pkgs.gradle
+    pkgs.cmake
+    pkgs.gnumake
+    pkgs.gcc
+    pkgs.pkg-config
+    pkgs.sqlite
+    pkgs.bun
+    pkgs.pnpm
+    pkgs.age
+    pkgs.sops
+    pkgs.gnupg
+    pkgs.protobuf
   ];
 
   # Joined to the tailnet 2026-10-13 with a one-time tagged auth key
