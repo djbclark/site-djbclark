@@ -17,7 +17,7 @@ stayturgid_automation_mode: ""
 
 # Mac as last peer for Fire Handsets/Shizuku bootstrap (device → Mac SSH).
 stayturgid_mac_peer:
-  tailscale: "100.113.53.87"
+  tailscale: "100.75.47.12"
   lan: "192.168.68.59"
   user: "djbclark"
   port: 22

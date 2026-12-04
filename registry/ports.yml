@@ -101,7 +101,7 @@ hosts:
          must_be_up: false,  # the desktop app owns the daemon; down while Paseo.app is quit
          tailscale_serve_port: 7263,
          note: "2026-10-18: Paseo daemon + web UI (github.com/getpaseo/paseo), started by Paseo.app (brew cask paseo); config and tailnet serve by roles/paseo_desktop. Also opens one ephemeral loopback port. No password, no relay: tailnet-only, never funnel. Same port on vps-primary and get. See docs/paseo.md."}
-      - {port: 3333,  bind: "100.113.53.87", owner: site, service: paseo-tailnet-alias, status: active,
+      - {port: 3333,  bind: "100.75.47.12", owner: site, service: paseo-tailnet-alias, status: active,
          must_be_up: false,  # fronts the 7263 daemon, which is down while Paseo.app is quit
          note: "2026-11-21 (djbclark): tailscaled's tailnet HTTPS listener `tailscale serve --bg --https=3333 http://127.0.0.1:7263`, an alias of the 7263 front for the same Paseo daemon (no new backend; 7263 stays so no client breaks). Tailnet-only, never funnel; reachable only by the sources in the Paseo Tailscale grant. Applied by roles/paseo_desktop (paseo_desktop_serve_ports). See docs/paseo.md."}
       - {port: 18806, bind: "127.0.0.1", owner: unmanaged, service: paseo-dev-daemon, status: default-claim,
@@ -176,8 +176,8 @@ hosts:
          note: "/opt/homebrew/opt/moshi-hook/bin/moshi-hook serve, via brew services (homebrew.mxcl.moshi-hook). KEEP — confirmed wanted by the operator 2026-08-07: the Moshi mobile app is in active use and this daemon is its agent bridge. What was retired 2026-07-30 was only the Moshi *webhook* ping path in favour of `hermes send`; that retirement never applied to moshi-hook itself, and the tap formula (rjyo/moshi) is not deprecated. Do not reclaim."}
       - {port: 18765, bind: "127.0.0.1", owner: site, service: signal-cli-daemon, status: active,
          note: "Hermes Signal transport; launchd ai.hermes.signal-cli, signal-cli daemon --http. Linked secondary device (never `signal-cli register` — that seizes the number's Signal account). Deliberately moved off 8080 on 2026-08-07: it collided with caddy-health, which this registry already records as having caused one prior collision. Pick an unusual port and claim it HERE before binding — 'free right now per lsof' is what made 8080 look safe."}
-      - {port: 9119,  bind: "100.113.53.87", owner: site, service: hermes-dashboard, status: active,
-         note: "2026-09-27: com.djbclark.hermes-dashboard launchd (roles/site_agents). hermes dashboard --host Tailscale IP --port 9119 --no-open --skip-build. Auth is local (~/.hermes dashboard.basic_auth + Nous OAuth), never git. Tailnet-only bind, same class as firerpa-mcp :8000. Android companion URL http://100.113.53.87:9119"}
+      - {port: 9119,  bind: "100.75.47.12", owner: site, service: hermes-dashboard, status: active,
+         note: "2026-09-27: com.djbclark.hermes-dashboard launchd (roles/site_agents). hermes dashboard --host Tailscale IP --port 9119 --no-open --skip-build. Auth is local (~/.hermes dashboard.basic_auth + Nous OAuth), never git. Tailnet-only bind, same class as firerpa-mcp :8000. Android companion URL http://100.75.47.12:9119"}
       - {port: 19825, bind: "127.0.0.1", owner: site, service: opencli-browser-bridge, status: default-claim,
          note: "site-djbclark#105: @jackwener/opencli's own micro-daemon (its hardcoded default port), auto-started on demand by the `opencli` CLI -- not a launchd service we manage. Backs bin/gemini_opencli_bridge.py (Hermes gemini_status/gemini_read/gemini_ask). See docs/reference/gemini-opencli-bridge.md."}
       - {port: 25463, bind: "127.0.0.1", owner: site, service: cline-hub, status: default-claim, must_be_up: false,
@@ -207,8 +207,8 @@ hosts:
       # firerpa-mcp (row below), keeping the tailnet bind. The hold is therefore
       # discharged, not bypassed — 8000 is now a claimed port like any other, and
       # any FUTURE reassignment needs its own sign-off.
-      - {port: 8000,  bind: "100.113.53.87", owner: stayturgid, service: firerpa-mcp, status: active,
-         note: "stayturgid control/bin/firerpa_mcp.py --transport streamable-http. Intentionally non-loopback, same rationale class as the 4318 vector-otlp-http row: this is an MCP server for fleet devices and off-host agents, so it binds the Tailscale address (100.113.53.87) rather than 0.0.0.0 — tailnet-reachable but never LAN- or internet-exposed, which is strictly tighter than 4318's 0.0.0.0. Bearer-token auth via `sudo-secretspec get FIRERPA_MCP_TOKEN`. Operator sign-off 2026-08-07 discharged the omlx reclaim hold above. Managed: launchd com.stayturgid.firerpa-mcp (KeepAlive), rendered by stayturgid control_node from the deploy checkout ${OPS_ROOT}/stayturgid (stayturgid#253)."}
+      - {port: 8000,  bind: "100.75.47.12", owner: stayturgid, service: firerpa-mcp, status: active,
+         note: "stayturgid control/bin/firerpa_mcp.py --transport streamable-http. Intentionally non-loopback, same rationale class as the 4318 vector-otlp-http row: this is an MCP server for fleet devices and off-host agents, so it binds the Tailscale address (100.75.47.12) rather than 0.0.0.0 — tailnet-reachable but never LAN- or internet-exposed, which is strictly tighter than 4318's 0.0.0.0. Bearer-token auth via `sudo-secretspec get FIRERPA_MCP_TOKEN`. Operator sign-off 2026-08-07 discharged the omlx reclaim hold above. Managed: launchd com.stayturgid.firerpa-mcp (KeepAlive), rendered by stayturgid control_node from the deploy checkout ${OPS_ROOT}/stayturgid (stayturgid#253)."}
       # Resolved (stayturgid#253, checked 2026-10-09): the hand-started process from
       # ~/src/ops-worktrees/main/stayturgid/ is gone; launchd com.stayturgid.firerpa-mcp
       # (KeepAlive, plist from ansible/roles/control_node) runs

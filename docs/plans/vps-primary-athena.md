@@ -196,7 +196,7 @@ imports = [
   # ...other modules unchanged...
 ];
 athena-afs.user = "djbclark";
-athena-afs.pushFrom = "100.113.53.87";
+athena-afs.pushFrom = "100.75.47.12";
 athena-afs.pushKeys = [
   "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAhjpIb8xyRFKfrYvZuwsaH4GgV/ViZfvq5XoNn3SgRy djbclark@mac-athena-tgt-push"
 ];
