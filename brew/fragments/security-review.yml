@@ -1,0 +1,67 @@
+# Security-review toolchain (scanners, supply-chain and Rust/C fuzzing tools).
+# Hand-edited. Project with: just brew-project
+# Docs: brew/README.md "Security-review toolchain" (what each tool is for, and
+# the non-brew installs: opengrep, cargo-vet, guarddog, capslock, Rust nightly).
+stack: security-review
+description: >-
+  Tools a generic open-source security review calls: secret, vulnerability and
+  SBOM scanners, GitHub Actions auditors, Go and Rust analyzers and fuzzers,
+  C/C++ analyzers, and signature verifiers. Installed 2026-12-04. Tools
+  already present from other fragments (semgrep, gitleaks, actionlint,
+  shellcheck, hadolint, ast-grep, nmap) are not repeated here.
+
+formulae:
+  - name: trufflehog
+    note: secret scanner that can verify whether a found credential is live
+  - name: osv-scanner
+    note: checks lockfiles against the OSV vulnerability database
+  - name: trivy
+    note: vulnerability, misconfiguration and secret scanner for repos and images
+  - name: grype
+    note: vulnerability scanner for images, directories and SBOMs
+  - name: syft
+    note: SBOM generator (pairs with grype)
+  - name: zizmor
+    note: static analyzer for GitHub Actions workflows
+  - name: poutine
+    note: build-pipeline security scanner (GitHub Actions, GitLab CI and others)
+  - name: pinact
+    note: pins GitHub Actions to commit SHAs
+  - name: scorecard
+    note: OpenSSF Scorecard repo security checks
+  - name: gosec
+    note: Go security static analyzer
+  - name: govulncheck
+    note: Go vulnerability check that only reports reachable code
+  - name: cargo-audit
+    note: Rust advisory-database audit of Cargo.lock
+  - name: cargo-deny
+    note: Rust licence, advisory, ban and source policy checker
+  - name: cargo-geiger
+    note: counts unsafe Rust in a crate and its dependencies
+  - name: cargo-fuzz
+    note: libFuzzer fuzzing for Rust (needs the nightly toolchain)
+  - name: cargo-careful
+    note: runs Rust tests with extra undefined-behaviour checks (needs nightly)
+  - name: cargo-llvm-cov
+    note: Rust code coverage
+  - name: cargo-binstall
+    note: installs prebuilt Cargo tools instead of building them
+  - name: afl++
+    note: coverage-guided fuzzer for C and C++
+  - name: joern
+    note: code property graph analysis for C, Java, JavaScript and more
+  - name: weggli
+    note: semantic C and C++ pattern search for vulnerability hunting
+  - name: cppcheck
+    note: C and C++ static analyzer
+  - name: flawfinder
+    note: quick C and C++ risky-function scanner
+  - name: cosign
+    note: verifies Sigstore signatures (also used by the opengrep installer)
+  - name: slsa-verifier
+    note: verifies SLSA build provenance
+
+casks:
+  - name: codeql
+    note: GitHub CodeQL CLI for deep semantic code scanning

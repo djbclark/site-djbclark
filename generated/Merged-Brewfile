@@ -36,6 +36,37 @@ cask "codexbar"  # [ai-quota-tools] CodexBar.app + codexbar CLI — primary mult
 
 cask "paseo"  # [paseo] desktop app + `paseo` CLI (linked to /opt/homebrew/bin/paseo)
 
+# === stack: security-review ===
+# Tools a generic open-source security review calls: secret, vulnerability and SBOM scanners, GitHub Actions auditors, Go and Rust analyzers and fuzzers, C/C++ analyzers, and signature verifiers. Installed 2026-12-04. Tools already present from other fragments (semgrep, gitleaks, actionlint, shellcheck, hadolint, ast-grep, nmap) are not repeated here.
+# fragment: brew/fragments/security-review.yml
+
+brew "afl++"  # [security-review] coverage-guided fuzzer for C and C++
+brew "cargo-audit"  # [security-review] Rust advisory-database audit of Cargo.lock
+brew "cargo-binstall"  # [security-review] installs prebuilt Cargo tools instead of building them
+brew "cargo-careful"  # [security-review] runs Rust tests with extra undefined-behaviour checks (needs nightly)
+brew "cargo-deny"  # [security-review] Rust licence, advisory, ban and source policy checker
+brew "cargo-fuzz"  # [security-review] libFuzzer fuzzing for Rust (needs the nightly toolchain)
+brew "cargo-geiger"  # [security-review] counts unsafe Rust in a crate and its dependencies
+brew "cargo-llvm-cov"  # [security-review] Rust code coverage
+brew "cosign"  # [security-review] verifies Sigstore signatures (also used by the opengrep installer)
+brew "cppcheck"  # [security-review] C and C++ static analyzer
+brew "flawfinder"  # [security-review] quick C and C++ risky-function scanner
+brew "gosec"  # [security-review] Go security static analyzer
+brew "govulncheck"  # [security-review] Go vulnerability check that only reports reachable code
+brew "grype"  # [security-review] vulnerability scanner for images, directories and SBOMs
+brew "joern"  # [security-review] code property graph analysis for C, Java, JavaScript and more
+brew "osv-scanner"  # [security-review] checks lockfiles against the OSV vulnerability database
+brew "pinact"  # [security-review] pins GitHub Actions to commit SHAs
+brew "poutine"  # [security-review] build-pipeline security scanner (GitHub Actions, GitLab CI and others)
+brew "scorecard"  # [security-review] OpenSSF Scorecard repo security checks
+brew "slsa-verifier"  # [security-review] verifies SLSA build provenance
+brew "syft"  # [security-review] SBOM generator (pairs with grype)
+brew "trivy"  # [security-review] vulnerability, misconfiguration and secret scanner for repos and images
+brew "trufflehog"  # [security-review] secret scanner that can verify whether a found credential is live
+brew "weggli"  # [security-review] semantic C and C++ pattern search for vulnerability hunting
+brew "zizmor"  # [security-review] static analyzer for GitHub Actions workflows
+cask "codeql"  # [security-review] GitHub CodeQL CLI for deep semantic code scanning
+
 # === stack: site ===
 # Packages the site repo owns: SecretSpec (E4), F2 workstation claim (herdr), and site orchestration tooling.
 # fragment: brew/fragments/site.yml
@@ -66,4 +97,4 @@ brew "vectordotdev/brew/vector"  # [stayturgid] serverapp_vector
 brew "victoriametrics"  # [stayturgid] serverapp_victoriametrics
 cask "android-platform-tools"  # [stayturgid] control_node prereqs (ADB); live Brewfile records as cask
 
-# summary: 1 taps, 32 formulae, 3 casks across 5 stack(s)
+# summary: 1 taps, 57 formulae, 4 casks across 6 stack(s)
