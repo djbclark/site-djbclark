@@ -103,7 +103,7 @@ VPS (no build there), then merge and deploy only on djbclark's go-ahead
    sudo), claude-code 2.1.223, kinit/moira/remctl/athrun on PATH, etserver on 2022
    and mosh-server start, firewall opening 2022/tcp and 60000-61000/udp only on
    `tailscale0` (public 2022 closed). Not verified by an agent: djbclark's own key
-   login (`~/.ssh/id_ed25519` is passphrase-protected and not in an agent).
+   login (`~/.ssh/id_ed25519` is passphrase-protected and not in an agent; archived 2026-12-04 to `~/.ssh/archive-20261204`, `vps_primary_key` is the login key).
 5. `security.sudo.wheelNeedsPassword = false` for `djbclark`: no local password
    exists, and root is already reachable with a key.
 6. **Phase B deployed 2026-10-15** (63fc0b8): OpenAFS 1.8.16.1 loaded without a
@@ -196,7 +196,7 @@ imports = [
   # ...other modules unchanged...
 ];
 athena-afs.user = "djbclark";
-athena-afs.pushFrom = "100.113.53.87";
+athena-afs.pushFrom = "100.97.8.124";
 athena-afs.pushKeys = [
   "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAhjpIb8xyRFKfrYvZuwsaH4GgV/ViZfvq5XoNn3SgRy djbclark@mac-athena-tgt-push"
 ];

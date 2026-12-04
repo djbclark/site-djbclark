@@ -9,10 +9,10 @@ dashboard (`com.stayturgid.dashboard` on loopback :4097).
 | Item | Value |
 | ---- | ----- |
 | LaunchAgent | `com.djbclark.hermes-dashboard` |
-| Program | `~/.local/bin/hermes dashboard --host 100.113.53.87 --port 9119 --no-open --skip-build` |
+| Program | `~/.local/bin/hermes dashboard --host 100.97.8.124 --port 9119 --no-open --skip-build` |
 | KeepAlive / RunAtLoad | true |
-| Bind | Tailscale `100.113.53.87:9119` (not LAN, not loopback) |
-| URL | `http://100.113.53.87:9119` |
+| Bind | Tailscale `100.97.8.124:9119` (not LAN, not loopback) |
+| URL | `http://100.97.8.124:9119` |
 | Auth | Nous OAuth and/or `dashboard.basic_auth` in `~/.hermes` (never git) |
 | Logs | `~/.hermes/logs/dashboard.log`, `dashboard.error.log` |
 | Role | `roles/site_agents` |
@@ -24,7 +24,7 @@ cd ${OPS_ROOT:-~/ops}/site-djbclark
 just site-agents-apply --tags hermes-dashboard
 just site-agents-status
 launchctl print "gui/$(id -u)/com.djbclark.hermes-dashboard"
-curl -sS http://100.113.53.87:9119/api/status
+curl -sS http://100.97.8.124:9119/api/status
 ```
 
 Do not run `hermes dashboard --stop` from a live gateway session if this job
@@ -36,7 +36,7 @@ launchctl bootout "gui/$(id -u)/com.djbclark.hermes-dashboard"
 
 ## Registry
 
-**Ports (`registry/ports.yml`):** `mac` host, port `9119`, bind `100.113.53.87`,
+**Ports (`registry/ports.yml`):** `mac` host, port `9119`, bind `100.97.8.124`,
 owner `site`, service `hermes-dashboard`.
 
 Claim the port here before binding anything else to 9119. Hermes' own default
