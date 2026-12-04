@@ -37,7 +37,7 @@ Usage: change-hermes [--list] [--dry-run] [N] [--no-probe] [--config PATH]
   --skip-window HHMM-HHMM  exit 75 (skip) when the local time is inside the window (watchdogs:
               0458-0510, the home network's nightly reboot).
 
-Concurrency (every run, the box's included, executes on the Mac): --auto and any config-writing
+Concurrency (every run, the box's included, executes on the Hermes host, `bigmac`): --auto and any config-writing
 run take an exclusive lock, the directory ~/.hermes/state/change-hermes.lock (mkdir is atomic on
 every filesystem; flock(1) is not on macOS). owner.json inside records pid, host and start time;
 the lock is stale, and is broken, when that pid is gone or the lock is older than 20 min (longer
@@ -48,10 +48,11 @@ Cooldown: a successful non-dry-run --auto writes ~/.hermes/state/change-hermes-a
 --auto within CHANGE_HERMES_AUTO_COOLDOWN_S (default 1800 s) only re-checks the current route
 (exit 0 usable / 10 not) instead of switching again.
 
-Remote use (off macOS without --config/HERMES_HOME, or --remote; e.g. the Grok Bot box): the script runs
-itself on the Mac over ssh (host alias CHANGE_HERMES_SSH, default `hermes-mac`), whose
+Remote use (on any machine whose short hostname is not the Hermes host, without --config/HERMES_HOME, or
+with --remote; e.g. the other Mac or the Grok Bot box): the script runs itself on the Hermes host over ssh
+(host alias CHANGE_HERMES_SSH, default the Hermes host name), whose
 authorized_keys entry forces bin/change-hermes-ssh-gate (allows --check, --list, --auto
-[--dry-run] only). Exit 73 = busy (another run holds the Mac's lock). Exit 75 = Mac unreachable (laptop asleep/off): callers treat it as a skip.
+[--dry-run] only). Exit 73 = busy (another run holds the Hermes host's lock). Exit 75 = Hermes host unreachable (asleep/off): callers treat it as a skip.
 """
 from __future__ import annotations
 
@@ -60,7 +61,9 @@ import concurrent.futures as cf
 import datetime as dt
 import json
 import os
+import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -126,6 +129,24 @@ EXIT_BUSY = 73  # another change-hermes holds the lock (EX_CANTCREAT): callers s
 LOCK = HERMES / "state" / "change-hermes.lock"
 LOCK_STALE_S = 1200
 AUTO_STAMP = HERMES / "state" / "change-hermes-auto.json"
+
+
+def hermes_host() -> str:
+    """Short name of the Mac that runs Hermes: $HERMES_HOST, else site_hermes_host in the
+    site inventory (found relative to this script's real path), else `bigmac`."""
+    env = os.environ.get("HERMES_HOST", "").strip().lower()
+    if env:
+        return env
+    try:
+        text = (Path(__file__).resolve().parents[1] / "inventory" / "group_vars" / "all.yml").read_text()
+    except OSError:
+        return "bigmac"
+    m = re.search(r"^site_hermes_host:\s*[\"']?([A-Za-z0-9_-]+)", text, re.MULTILINE)
+    return m.group(1).lower() if m else "bigmac"
+
+
+def is_hermes_host() -> bool:
+    return socket.gethostname().split(".")[0].lower() == hermes_host()
 
 
 def _pid_alive(pid: int) -> bool:
@@ -399,8 +420,8 @@ def auto_pick(cfg: dict, env: dict[str, str]) -> Option | None:
 
 
 def remote(argv: list[str]) -> int:
-    """Run on the Mac over ssh (forced-command gate there). 75 = unreachable."""
-    host = os.environ.get("CHANGE_HERMES_SSH", "hermes-mac")
+    """Run on the Hermes host over ssh (forced-command gate there). 75 = unreachable."""
+    host = os.environ.get("CHANGE_HERMES_SSH", hermes_host())
     try:
         r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, "--", *argv],
                            timeout=900)
@@ -544,12 +565,12 @@ def main() -> int:
     ap.add_argument("--config", type=Path, default=CONFIG)
     ap.add_argument("--auto", action="store_true", help="apply the first working route in AUTO_ORDER")
     ap.add_argument("--check", action="store_true", help="probe the current fallback route only")
-    ap.add_argument("--remote", action="store_true", help="run on the Mac over ssh (default when no local config)")
+    ap.add_argument("--remote", action="store_true", help="run on the Hermes host over ssh (default off that host)")
     ap.add_argument("--skip-window", metavar="HHMM-HHMM", help="exit 75 (skip) inside this local-time window")
     args = ap.parse_args()
 
-    # Hermes lives on the Mac: off macOS, without an explicit --config/HERMES_HOME, run there.
-    local = sys.platform == "darwin" or "HERMES_HOME" in os.environ or "--config" in sys.argv
+    # Hermes lives on one Mac (site_hermes_host): anywhere else, without an explicit --config/HERMES_HOME, run there.
+    local = is_hermes_host() or "HERMES_HOME" in os.environ or "--config" in sys.argv
     if args.remote or not local:
         fwd = [a for a in sys.argv[1:] if a != "--remote"]
         return remote(fwd)
