@@ -14,7 +14,8 @@ Checks:
 Exit 0 clean, 1 findings, 2 cannot read/parse.
 Run from repo root:  bin/registry_lint.py   (or: uv run bin/registry_lint.py)
 
---reconcile mode (site-djbclark#107): diffs registry/ports.yml's `mac` host
+--reconcile mode (site-djbclark#107): diffs registry/ports.yml's host section
+(this machine's short hostname, `mac` if it has none; --host overrides)
 against this machine's actual TCP listeners (`lsof`). Opt-in and advisory
 only — never part of the default lint gate above, and always exits 0 — since
 the default path also runs in CI, where the host's listeners are meaningless,
@@ -28,6 +29,7 @@ from __future__ import annotations
 import argparse
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tomllib
@@ -354,6 +356,16 @@ def pid_cmdline(pid: str) -> str:
         return ""
 
 
+def default_reconcile_host() -> str:
+    """This machine's short hostname if registry/ports.yml has a section for it, else "mac"."""
+    name = socket.gethostname().split(".")[0].lower()
+    try:
+        hosts = (yaml.safe_load((REPO / "registry" / "ports.yml").read_text()) or {}).get("hosts") or {}
+    except (OSError, yaml.YAMLError):
+        return "mac"
+    return name if name in hosts else "mac"
+
+
 def reconcile(host: str = "mac") -> int:
     """Diff registry/ports.yml[host] against this machine's real listeners.
     Advisory only (site-djbclark#107): always returns 0, never participates
@@ -435,7 +447,11 @@ def main() -> int:
         action="store_true",
         help="diff registry/ports.yml against this machine's live TCP listeners (advisory, always exits 0)",
     )
-    parser.add_argument("--host", default="mac", help="host key in registry/ports.yml to reconcile against (default: mac)")
+    parser.add_argument(
+        "--host",
+        default=None,
+        help="host key in registry/ports.yml to reconcile against (default: this machine's short hostname, else mac)",
+    )
     parser.add_argument(
         "--strict",
         action="store_true",
@@ -447,7 +463,7 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.reconcile:
-        return reconcile(args.host)
+        return reconcile(args.host or default_reconcile_host())
 
     findings: list[str] = []
     try:

@@ -235,12 +235,42 @@ class RegistryReconcileTest(unittest.TestCase):
 
     def test_reconcile_flag_routes_to_reconcile_not_default_lint(self):
         with patch("registry_lint.sys.argv", ["registry_lint.py", "--reconcile"]), \
+             patch("registry_lint.default_reconcile_host", return_value="mac"), \
              patch("registry_lint.reconcile", return_value=0) as mock_reconcile, \
              patch("registry_lint.lint_ports") as mock_lint_ports:
             exit_code = registry_lint.main()
         mock_reconcile.assert_called_once_with("mac")
         mock_lint_ports.assert_not_called()
         self.assertEqual(exit_code, 0)
+
+    def _default_host(self, hostname: str, ports_yml: str | None = None) -> str:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            self._write_repo(tmp)
+            if ports_yml is not None:
+                (tmp / "registry" / "ports.yml").write_text(ports_yml)
+            with patch("registry_lint.REPO", tmp), \
+                 patch("registry_lint.socket.gethostname", return_value=hostname):
+                return registry_lint.default_reconcile_host()
+
+    def test_default_host_is_this_machines_short_hostname_when_in_registry(self):
+        both = "hosts:\n  mac:\n    ports: []\n  bigmac:\n    ports: []\n"
+        self.assertEqual(self._default_host("BigMac.local", both), "bigmac")
+        self.assertEqual(self._default_host("mac", both), "mac")
+
+    def test_default_host_falls_back_to_mac_without_a_section(self):
+        self.assertEqual(self._default_host("some-laptop.local"), "mac")
+
+    def test_default_host_falls_back_to_mac_on_unreadable_registry(self):
+        self.assertEqual(self._default_host("bigmac", "hosts: [unclosed"), "mac")
+
+    def test_reconcile_flag_uses_default_host_and_explicit_host_wins(self):
+        for argv, expect in ((["--reconcile"], "bigmac"), (["--reconcile", "--host", "mac"], "mac")):
+            with patch("registry_lint.sys.argv", ["registry_lint.py", *argv]), \
+                 patch("registry_lint.default_reconcile_host", return_value="bigmac"), \
+                 patch("registry_lint.reconcile", return_value=0) as mock_reconcile:
+                registry_lint.main()
+            mock_reconcile.assert_called_once_with(expect)
 
     def test_no_flag_routes_to_default_lint_not_reconcile(self):
         with patch("registry_lint.sys.argv", ["registry_lint.py"]), \
