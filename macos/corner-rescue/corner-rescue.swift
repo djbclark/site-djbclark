@@ -20,7 +20,16 @@ import Carbon
 
 let home = FileManager.default.homeDirectoryForCurrentUser.path
 let logPath = "\(home)/.local/state/corner-rescue.log"
-let karabinerCLI = "/Library/Application Support/org.pqrs/Karabiner-Elements/bin/karabiner_cli"
+// Karabiner 17.0.0 dropped the standalone bin/ tree; the CLI now lives in the
+// app bundle (the Homebrew shim is a copy of the same binary).
+let karabinerCLICandidates = [
+    "/Applications/Karabiner-Elements.app/Contents/Helpers/karabiner_cli",
+    "/Library/Application Support/org.pqrs/Karabiner-Elements/bin/karabiner_cli",
+    "/opt/homebrew/bin/karabiner_cli",
+]
+let karabinerCLI: String? = karabinerCLICandidates.first {
+    FileManager.default.isExecutableFile(atPath: $0)
+}
 let passthroughProfile = "Rescue passthrough"
 let dwell: TimeInterval = 0.5
 let countdownSeconds = 30
@@ -385,7 +394,7 @@ func fix() {
     }
     // 2. Bounce through a profile that ignores the built-in keyboard: Karabiner
     //    ungrabs then regrabs it, releasing any stuck virtual keys/buttons.
-    if FileManager.default.isExecutableFile(atPath: karabinerCLI) {
+    if let karabinerCLI {
         let current = run(karabinerCLI, ["--show-current-profile-name"])
         let profiles = run(karabinerCLI, ["--list-profile-names"]).split(separator: "\n").map(String.init)
         if profiles.contains(passthroughProfile) && current != passthroughProfile && !current.isEmpty {
