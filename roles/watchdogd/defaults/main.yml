@@ -67,11 +67,18 @@ watchdogd_log_backups: 3
 
 # One watchdogd.d/<name>.toml per entry, from templates/watchdogd.d/<name>.toml.j2.
 # A TOML in watchdogd.d that is not listed here is removed.
-watchdogd_services:
+# hermes-gateway and hermes-quota are added only on the Hermes host
+# (site_hermes_host in inventory/group_vars/all.yml; djbclark 2026-12-04).
+watchdogd_hermes_host: "{{ site_hermes_host | default('bigmac') }}"
+watchdogd_is_hermes_host: >-
+  {{ (ansible_facts['hostname'] | lower) == (watchdogd_hermes_host | lower) }}
+watchdogd_hermes_services:
+  - hermes-gateway
+  - hermes-quota
+watchdogd_base_services:
   - litellm
   - xai-oauth-bridge
   - basic-memory-mcp
-  - hermes-gateway
   - funnel
   - funnel-beeper
   - provider-health
@@ -80,10 +87,12 @@ watchdogd_services:
   # NeoFinder runs; ~/.local/bin/neofinder-update runs one by hand. The
   # template stays in watchdogd.d/ so re-adding the name here restores it.
   - auxkc-heal
-  - hermes-quota
   - finder-mds
   - mobileassetd-watch
   - image-thumbnail
+watchdogd_services: >-
+  {{ watchdogd_base_services
+     + (watchdogd_hermes_services if (watchdogd_is_hermes_host | bool) else []) }}
 
 # shutdown-thaw: a second, persistent LaunchAgent next to the watchdog
 # (2026-10-15). It thaws the SIGSTOPped Apple daemons when a logout, restart

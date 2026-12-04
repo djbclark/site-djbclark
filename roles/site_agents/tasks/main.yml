@@ -295,6 +295,55 @@
   when: site_agents_hermes_dashboard_enabled | bool
   tags: [hermes-dashboard]
 
+# Hermes runs on one Mac only (site_hermes_host). On any other Mac, boot out and
+# disable the Hermes launchd jobs and park their plists as *.disabled (the repo's
+# own convention for retired agents). Nothing under ~/.hermes is touched.
+- name: Probe Hermes launchd jobs that belong to the Hermes host only
+  ansible.builtin.command:
+    argv: [launchctl, print, "gui/{{ site_agents_uid }}/{{ item }}"]
+  loop: "{{ site_agents_hermes_host_only_labels }}"
+  register: _hermes_retire_probe
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: not (site_agents_hermes_dashboard_enabled | bool)
+  tags: [hermes-dashboard]
+
+- name: Boot out Hermes launchd jobs on a non-Hermes host
+  ansible.builtin.command:
+    argv: [launchctl, bootout, "gui/{{ site_agents_uid }}/{{ item.item }}"]
+  loop: "{{ _hermes_retire_probe.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when:
+    - not (site_agents_hermes_dashboard_enabled | bool)
+    - not ansible_check_mode
+    - item.rc | default(1) == 0
+  changed_when: true
+  tags: [hermes-dashboard]
+
+- name: Disable Hermes launchd jobs on a non-Hermes host
+  ansible.builtin.command:
+    argv: [launchctl, disable, "gui/{{ site_agents_uid }}/{{ item }}"]
+  loop: "{{ site_agents_hermes_host_only_labels }}"
+  when:
+    - not (site_agents_hermes_dashboard_enabled | bool)
+    - not ansible_check_mode
+  changed_when: false
+  tags: [hermes-dashboard]
+
+- name: Park Hermes LaunchAgent plists on a non-Hermes host
+  ansible.builtin.command:
+    argv:
+      - mv
+      - -n
+      - "{{ site_agents_launchagents_dir }}/{{ item }}.plist"
+      - "{{ site_agents_launchagents_dir }}/{{ item }}.plist.disabled"
+    removes: "{{ site_agents_launchagents_dir }}/{{ item }}.plist"
+  loop: "{{ site_agents_hermes_host_only_labels }}"
+  when: not (site_agents_hermes_dashboard_enabled | bool)
+  tags: [hermes-dashboard]
+
 # S1 evidence ingest cycle (2026-10-12). Off by default; see defaults/main.yml.
 - name: Check the S1 ingest cycle script and interpreter
   ansible.builtin.stat:
