@@ -84,6 +84,10 @@ def sink(
     dry_run: bool = False,
     limit: int | None = None,
 ) -> dict[str, Any]:
+    if not state_db.exists():
+        # Hermes runs on one Mac only (site_hermes_host); elsewhere there is no live DB.
+        return {"read": 0, "created": 0, "skipped": 0, "from_id": 0, "to_id": 0,
+                "state_db_missing": True}
     uri = state_db.resolve().as_uri()
     batch = batch or f"hermes-sink:{now_iso()}"
     checkpoint = store.checkpoint(PRODUCER, uri)
@@ -169,13 +173,17 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--limit", type=int, default=None)
 
     args = parser.parse_args(argv)
+    state_db = Path(args.state_db).expanduser()
+    if not state_db.exists():
+        print(f"s1_hermes: no state.db at {state_db} (Hermes runs on one Mac only): skipped")
+        return 0
     kwargs: dict[str, Any] = {}
     if args.db:
         kwargs["db_path"] = args.db
     if args.cas:
         kwargs["cas_root"] = args.cas
     store = EvidenceStore(**kwargs)
-    result = sink(store, Path(args.state_db).expanduser(),
+    result = sink(store, state_db,
                   dry_run=args.dry_run, limit=args.limit)
     print(json.dumps({"dry_run": args.dry_run, **result}, indent=2))
     store.close()

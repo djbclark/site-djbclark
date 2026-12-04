@@ -211,5 +211,37 @@ class TestGroupingAndTime(HermesSinkTestCase):
         self.assertEqual(json.loads(self.store.raw_for(eid))["content"], "exact ✓ payload")
 
 
+class TestMissingStateDb(unittest.TestCase):
+    """Off the Hermes host there is no ~/.hermes/state.db: skip cleanly, never raise."""
+
+    def test_sink_returns_empty_result_when_db_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = s1.EvidenceStore(root / "s1.sqlite3", root / "cas")
+            try:
+                r = sink.sink(store, root / "nope.db")
+                self.assertEqual((r["read"], r["created"]), (0, 0))
+                self.assertTrue(r["state_db_missing"])
+                self.assertEqual(store.stats()["events"], 0)
+            finally:
+                store.close()
+
+    def test_main_prints_one_line_and_succeeds(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = sink.main(["--db", str(root / "s1.sqlite3"), "--cas", str(root / "cas"),
+                                "--state-db", str(root / "nope.db"), "sink"])
+            self.assertEqual(rc, 0)
+            lines = out.getvalue().strip().splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertIn("no state.db", lines[0])
+            self.assertFalse((root / "s1.sqlite3").exists(), "must not create an S1 db for nothing")
+
+
 if __name__ == "__main__":
     unittest.main()
