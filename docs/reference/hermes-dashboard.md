@@ -1,6 +1,14 @@
-# Hermes web dashboard (site Mac)
+# Hermes web dashboard (bigmac)
 
-KeepAlive LaunchAgent so the Android Hermes app can reach this Mac over
+> **Hermes runs only on `bigmac` (djbclark, 2026-12-04).** `mac` retired its Hermes
+> LaunchAgents (dashboard, MCP bridge/auth, memory-journal; gateway and signal-cli were
+> already disabled) and its `/hermes-mcp` Funnel route. The switch is `site_hermes_host`
+> in `inventory/group_vars/all.yml`; `roles/site_agents` keeps the dashboard on that host
+> and parks the plists as `*.plist.disabled` elsewhere. `mac` clients reach the MCP at
+> `https://bigmac.greyhound-sidemirror.ts.net:8443/hermes-mcp/mcp` with the bearer
+> `HERMES_MCP_TOKEN` (sudo-secretspec). `hermes-ping` keeps using the local `hermes send` CLI.
+
+KeepAlive LaunchAgent so the Android Hermes app can reach bigmac over
 Tailscale after a reboot or a closed Terminal. Not the stayturgid fleet
 dashboard (`com.stayturgid.dashboard` on loopback :4097).
 
@@ -20,7 +28,7 @@ dashboard (`com.stayturgid.dashboard` on loopback :4097).
 ### Operator commands
 
 ```bash
-cd ${OPS_ROOT:-~/ops}/site-djbclark
+cd ${OPS_ROOT:-~/ops}/site-public-djbclark   # run on bigmac
 just site-agents-apply --tags hermes-dashboard
 just site-agents-status
 launchctl print "gui/$(id -u)/com.djbclark.hermes-dashboard"
@@ -36,7 +44,7 @@ launchctl bootout "gui/$(id -u)/com.djbclark.hermes-dashboard"
 
 ## Registry
 
-**Ports (`registry/ports.yml`):** `mac` host, port `9119`, bind `100.97.8.124`,
+**Ports (`registry/ports.yml`):** `bigmac` host, port `9119`, bind `100.97.8.124`,
 owner `site`, service `hermes-dashboard`.
 
 Claim the port here before binding anything else to 9119. Hermes' own default

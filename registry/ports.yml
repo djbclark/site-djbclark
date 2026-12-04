@@ -140,10 +140,6 @@ hosts:
       # The six bridge ports were observed listening but never registered; rows
       # added 2026-09-26 when 18796 was allocated. Pairs: raw mcp-proxy (even)
       # behind a bearer-auth caddy (odd) that the 8443 funnel fronts.
-      - {port: 18790, bind: "127.0.0.1", owner: unmanaged, service: hermes-mcp-bridge, status: active,
-         note: "mcp-proxy → ~/.local/libexec/hermes-mcp-bridge/hermes_mcp_plus.py (hermes mcp serve + ask_hermes). Also the shared Hermes MCP for local Claude Code sessions since 2026-09-26 (~/.claude.json hermes → http://127.0.0.1:18790/mcp), and for Codex since 2026-10-12 (~/.codex/config.toml [mcp_servers.hermes] url)"}
-      - {port: 18791, bind: "127.0.0.1", owner: unmanaged, service: hermes-mcp-auth, status: active,
-         note: "caddy bearer gate for 18790; funnel path 8443/hermes-mcp"}
       - {port: 18792, bind: "127.0.0.1", owner: unmanaged, service: saner-mcp-bridge, status: active,
          note: "mcp-proxy → ~/.opencli/plugins/saner/mcp/saner_mcp.py"}
       - {port: 18793, bind: "127.0.0.1", owner: unmanaged, service: saner-mcp-auth, status: active,
@@ -174,10 +170,6 @@ hosts:
       # process recorded twice. Verified nothing listens on 14000.
       - {port: 24543, bind: "127.0.0.1", owner: site, service: moshi-hook, status: active,
          note: "/opt/homebrew/opt/moshi-hook/bin/moshi-hook serve, via brew services (homebrew.mxcl.moshi-hook). KEEP — confirmed wanted by the operator 2026-08-07: the Moshi mobile app is in active use and this daemon is its agent bridge. What was retired 2026-07-30 was only the Moshi *webhook* ping path in favour of `hermes send`; that retirement never applied to moshi-hook itself, and the tap formula (rjyo/moshi) is not deprecated. Do not reclaim."}
-      - {port: 18765, bind: "127.0.0.1", owner: site, service: signal-cli-daemon, status: active,
-         note: "Hermes Signal transport; launchd ai.hermes.signal-cli, signal-cli daemon --http. Linked secondary device (never `signal-cli register` — that seizes the number's Signal account). Deliberately moved off 8080 on 2026-08-07: it collided with caddy-health, which this registry already records as having caused one prior collision. Pick an unusual port and claim it HERE before binding — 'free right now per lsof' is what made 8080 look safe."}
-      - {port: 9119,  bind: "100.97.8.124", owner: site, service: hermes-dashboard, status: active,
-         note: "2026-09-27: com.djbclark.hermes-dashboard launchd (roles/site_agents). hermes dashboard --host Tailscale IP --port 9119 --no-open --skip-build. Auth is local (~/.hermes dashboard.basic_auth + Nous OAuth), never git. Tailnet-only bind, same class as firerpa-mcp :8000. Android companion URL http://100.97.8.124:9119"}
       - {port: 19825, bind: "127.0.0.1", owner: site, service: opencli-browser-bridge, status: default-claim,
          note: "site-djbclark#105: @jackwener/opencli's own micro-daemon (its hardcoded default port), auto-started on demand by the `opencli` CLI -- not a launchd service we manage. Backs bin/gemini_opencli_bridge.py (Hermes gemini_status/gemini_read/gemini_ask). See docs/reference/gemini-opencli-bridge.md."}
       - {port: 25463, bind: "127.0.0.1", owner: site, service: cline-hub, status: default-claim, must_be_up: false,
@@ -302,6 +294,19 @@ hosts:
         note: "macOS rapportd (Continuity) -- random high port per boot; observed 65309"
       - pattern: "node_modules/vitest"
         note: "Vitest workers running in-process test daemons (e.g. Paseo createTestPaseoDaemon / connected-hosts e2e) on ephemeral 127.0.0.1:0 loopback ports under bgrun"
+
+  # Hermes runs only here since 2026-12-04 (site_hermes_host in inventory/group_vars/all.yml).
+  # mac clients reach its MCP through the Funnel route https://bigmac.greyhound-sidemirror.ts.net:8443/hermes-mcp (bearer HERMES_MCP_TOKEN).
+  bigmac:
+    ports:
+      - {port: 18790, bind: "127.0.0.1", owner: unmanaged, service: hermes-mcp-bridge, status: active,
+         note: "mcp-proxy → ~/.local/libexec/hermes-mcp-bridge/hermes_mcp_plus.py (hermes mcp serve + ask_hermes). Also the shared Hermes MCP for local Claude Code sessions since 2026-09-26 (~/.claude.json hermes → http://127.0.0.1:18790/mcp), and for Codex since 2026-10-12 (~/.codex/config.toml [mcp_servers.hermes] url)"}
+      - {port: 18791, bind: "127.0.0.1", owner: unmanaged, service: hermes-mcp-auth, status: active,
+         note: "caddy bearer gate for 18790; funnel path 8443/hermes-mcp"}
+      - {port: 18765, bind: "127.0.0.1", owner: site, service: signal-cli-daemon, status: active,
+         note: "Hermes Signal transport; launchd ai.hermes.signal-cli, signal-cli daemon --http. Linked secondary device (never `signal-cli register` — that seizes the number's Signal account). Deliberately moved off 8080 on 2026-08-07: it collided with caddy-health, which this registry already records as having caused one prior collision. Pick an unusual port and claim it HERE before binding — 'free right now per lsof' is what made 8080 look safe."}
+      - {port: 9119,  bind: "100.97.8.124", owner: site, service: hermes-dashboard, status: active,
+         note: "2026-09-27: com.djbclark.hermes-dashboard launchd (roles/site_agents). hermes dashboard --host Tailscale IP --port 9119 --no-open --skip-build. Auth is local (~/.hermes dashboard.basic_auth + Nous OAuth), never git. Tailnet-only bind, same class as firerpa-mcp :8000. Android companion URL http://100.97.8.124:9119 (bigmac only; mac retired its copy 2026-12-04)"}
 
   # E5: Intel Mac mini — same loopback LiteLLM port claim; host offline/unprovisioned
   # on the tailnet as of 2026-07-20. status planned until first successful apply.
