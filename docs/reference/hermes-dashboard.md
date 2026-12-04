@@ -42,6 +42,32 @@ is loaded — launchd will restart it. Boot it out instead:
 launchctl bootout "gui/$(id -u)/com.djbclark.hermes-dashboard"
 ```
 
+## Do not start a second gateway
+
+Both Macs were clones, so `mac` still has the same bot tokens in `~/.hermes` and the same
+37-job cron table in `~/.hermes/cron/jobs.json`. Nothing ticks it while mac's gateway is
+stopped. Only the launchd disables hold it off (`com.stayturgid.hermes-gateway`,
+`ai.hermes.signal-cli`, and the four labels the role parks). A second gateway breaks
+things at once: on 2026-12-04 mac's gateway took the Telegram `getUpdates` poll and
+bigmac's Telegram adapter died with a polling conflict; every cron job that delivers to
+Telegram would also fire twice. A stayturgid deploy to `mac` may try to bootstrap the
+gateway again: check `launchctl print-disabled gui/$(id -u) | grep hermes` there first.
+
+## Moving Hermes to another Mac
+
+1. Change `site_hermes_host` in `inventory/group_vars/all.yml`; commit and push.
+2. On both Macs: `just site-agents-apply --tags hermes-dashboard` and
+   `ansible-playbook playbooks/watchdogd.yml --limit mac`.
+3. Stop and `launchctl disable` the gateway on the old host before enabling it on the new one.
+4. Move the Funnel path `/hermes-mcp` (`tailscale serve --https=8443 --set-path=/hermes-mcp`)
+   and keep `header_up Host {upstream_hostport}` in the `reverse_proxy` block of
+   `~/.local/libexec/hermes-mcp-bridge/Caddyfile` on the new host. Without it mcp-proxy
+   answers 421 "Invalid Host header" (2026-11-05 to 2026-12-04). The bridge files are live
+   state, not in Ansible.
+5. Re-point clients (Codex `[mcp_servers.hermes]` on the other Mac) at the new Funnel URL.
+6. Verify with an authenticated MCP `initialize`, not just the 401: the watchdog's
+   `bin/funnel_probe.sh` checks only the 401 and did not catch the 421.
+
 ## Registry
 
 **Ports (`registry/ports.yml`):** `bigmac` host, port `9119`, bind `100.97.8.124`,
