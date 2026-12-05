@@ -11,6 +11,7 @@
     ./disko.nix
     ../modules/packages.nix
     ../modules/terminals.nix
+    ../modules/tailscale-unstable.nix
     ../modules/users.nix
     ./rustdesk.nix
     ./gradle-cache.nix

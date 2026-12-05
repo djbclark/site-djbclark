@@ -12,6 +12,7 @@
     ../modules/google-proxy.nix
     ../modules/packages.nix
     ../modules/terminals.nix
+    ../modules/tailscale-unstable.nix
     ../modules/users.nix
   ];
 
