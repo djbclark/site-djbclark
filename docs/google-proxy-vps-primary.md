@@ -143,7 +143,9 @@ Tailscale's rules: restart tailscaled right after it.
       connections per second (burst 40); there is no DNAT, the port is used directly;
    2. tinyproxy: `Allow 18.4.60.84`, HTTP basic auth (user `hyades`, the existing `/etc/tinyproxy-google.auth`, the same credential as
       leg A), `ConnectPort 443`, `FilterDefaultDeny Yes` and only `^google\.com$`, `^www\.google\.com$` and `^cse\.google\.com$` (three
-      hosts, not the shared `allowedHosts` list: widen it by copying a pattern, never wholesale);
+      hosts, not the shared `allowedHosts` list: widen it by copying a pattern, never wholesale). `ConnectPort 443` limits CONNECT only: an
+      authenticated plain-HTTP request to one of those three hosts on another port passes the filter, so the home proxy's own
+      port rule is the second gate;
    3. it binds the public address only (read from the interface at start) and does not listen on the tailnet;
    4. the unit has the hardening block of `tinyproxy-google` (`DynamicUser`, no capabilities, `ProtectSystem=strict`, 128 MiB, syscall
       filter), `Timeout 30` and `MaxClients 8`; access log `journalctl -u tinyproxy-home-relay`.

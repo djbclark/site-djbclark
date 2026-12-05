@@ -15,10 +15,13 @@ let
     && !(lib.hasInfix "26368" primaryOff.config.networking.firewall.extraCommands);
 in
 assert lib.assertMsg offOk "homeLeg must be off by default: tinyproxy-home-relay or port 26368 present without enable";
+# The enabled form must satisfy the module's own assertions and render a systemd unit (forces evaluation of both).
+assert lib.assertMsg (lib.all (a: a.assertion) hubOn.config.assertions) "homeLeg enabled: a NixOS assertion fails";
 pkgs.runCommand "google-home-leg-check"
   {
     start = unitOn.serviceConfig.ExecStart;
     credentials = builtins.toJSON unitOn.serviceConfig.LoadCredential;
+    unitFile = hubOn.config.systemd.units."tinyproxy-home-relay.service".unit;
     fwOn = fw hubOn;
     fwOff = fw hubOff;
   }
@@ -55,6 +58,10 @@ pkgs.runCommand "google-home-leg-check"
 
     echo "$credentials" | grep -qF '/etc/tinyproxy-google.auth' || fail "LoadCredential proxyauth"
     echo "$credentials" | grep -qF 'homeauth:/etc/tinyproxy-home-upstream.auth' || fail "LoadCredential homeauth"
+
+    # Rendered unit: the credentials are loaded by systemd and the unit runs as a transient user.
+    grep -qF 'LoadCredential=homeauth:/etc/tinyproxy-home-upstream.auth' "$unitFile/tinyproxy-home-relay.service" || fail "unit LoadCredential homeauth"
+    grep -qx 'DynamicUser=true' "$unitFile/tinyproxy-home-relay.service" || fail "unit DynamicUser"
 
     # Firewall: three iptables commands for 26368 from 18.4.60.84, and the rules are absent from the committed config.
     [ "$(grep -c -e '--dport 26368' "$fwOn")" = 3 ] || fail "expected three --dport 26368 rules (connlimit, conntrack+hashlimit, accept)"
