@@ -1,4 +1,32 @@
-#!/usr/bin/env bash
+#!/bin/sh
+# shellcheck shell=bash
+# PATH trampoline (operator 2026-12-05, "Caller PATH for the child"; see "PATH split" below). This first block runs under sh,
+# which never reads BASH_ENV, so PATH is still exactly what the caller exported. Once bash starts, BASH_ENV (~/.bashrc on this
+# Mac) re-prepends Homebrew ahead of whatever the caller pinned, before any line of bgrun could save PATH. So: record PATH in
+# BGRUN_CALLER_PATH, then re-exec this file under bash (same pid); the bash part below reads the variable and unsets it at once,
+# so it never reaches a child. The pid (kept through the exec) proves the variable is this run's, never a stale inherited one.
+# The re-exec happens once: BGRUN_REEXEC=1 marks the second pass, so a `bash` on PATH that forks a new bash (a wrapper or shim:
+# new pid, pid check fails) is taken on trust instead of looping; the saved PATH is then still the caller's. All three
+# variables are unset before anything else runs. Run as `bash bgrun`, the block runs under bash and records PATH as BASH_ENV
+# left it (no worse than before).
+# The saved PATH is cleaned once, in pure sh: empty and "." entries are dropped (order kept), as ~/.bashrc's __path_dedup does,
+# so `bgrun make` in an untrusted tree never runs ./make. A PATH with nothing left falls back to the system directories.
+if [ "${BGRUN_CALLER_PID-}" != "$$" ] && [ "${BGRUN_REEXEC-}" != 1 ]; then
+  BGRUN_CALLER_PATH=$PATH BGRUN_CALLER_PID=$$ BGRUN_REEXEC=1
+  export BGRUN_CALLER_PATH BGRUN_CALLER_PID BGRUN_REEXEC
+  exec bash "$0" "$@"
+fi
+if [ -n "${BGRUN_REEXEC-}" ] && [ -n "${BGRUN_CALLER_PATH+x}" ]; then bg_p=$BGRUN_CALLER_PATH; else bg_p=$PATH; fi
+unset BGRUN_CALLER_PATH BGRUN_CALLER_PID BGRUN_REEXEC
+bg_caller_path=; bg_ifs_set=${IFS+x}; bg_ifs=$IFS; IFS=:; set -f
+for bg_d in $bg_p; do
+  case $bg_d in '' | .) continue ;; esac
+  bg_caller_path=${bg_caller_path:+$bg_caller_path:}$bg_d
+done
+if [ -n "$bg_ifs_set" ]; then IFS=$bg_ifs; else unset IFS; fi
+set +f
+[ -n "$bg_caller_path" ] || bg_caller_path=/usr/bin:/bin:/usr/sbin:/sbin
+unset bg_p bg_d bg_ifs bg_ifs_set
 # EDITING THIS FILE: other agents run it live. Never edit in place: write the new version to a temp file in this
 # directory, `bash -n` it, then `mv -f` it over (~/AGENTS.md item 2; 2026-11-01: in-place edits gave callers a syntax error).
 # bg — run a command at utility QoS (taskpolicy -c utility).
@@ -168,6 +196,15 @@
 #
 # JAVA_HOME: callers keep their own. ~/.bashrc (sourced via BASH_ENV) only sets its JDK 25
 # default when JAVA_HOME is unset; `bg env JAVA_HOME=<jdk> ./gradlew …` also works.
+# PATH split (operator 2026-12-05, "Caller PATH for the child"): bgrun's own helpers (gdate, gseq, gawk, gtr, shlock,
+# load-watch, python3, taskpolicy...) resolve with Homebrew first, as always; the user's command runs with the PATH the
+# caller handed bgrun, so a runtime the caller pinned by prepending its directory (a CI Node 22.20.0, say) is not shadowed by
+# Homebrew's. The caller's PATH is kept in order but with empty and "." entries dropped (trampoline, top of this file), and a
+# caller whose PATH lacks Homebrew, rustup, ~/.cargo/bin or openjdk (launchd, cron, `env -i`) no longer has them added: "cargo:
+# not found" under bgrun means the caller's PATH, not bgrun. bg_caller_path (saved by the trampoline) is restored just before the
+# exec (bg_restore_caller_path), and used for the one probe that runs the command's own name before the exec (`container
+# --version`, on the absolute path a bare `container` resolves to). Remote offload (bin/bg-offload) never runs the command here
+# and keeps bgrun's PATH. Not exported: it is bgrun's own variable, never part of the child's environment.
 export PATH="/opt/homebrew/bin:$PATH"
 
 # Linux fallbacks for the macOS/Homebrew names this script calls. When the g-names
@@ -1430,9 +1467,11 @@ fi
 # flags) the first word must be `container` or an absolute path that resolves to the `container` on bgrun's PATH or into a
 # .../Cellar/container/... keg (decided before anything runs: any other script named container is never executed to be tested; never
 # ./container or scripts/container either) and must answer `--version` with "container CLI version"; prints it, else fails (the
-# command then runs as before, unguarded). BG_CONTAINER_TEST_CLI=PATH adds one more accepted path, for tests.
+# command then runs as before, unguarded). BG_CONTAINER_TEST_CLI=PATH adds one more accepted path, for tests. A bare `container`
+# is resolved once, on the caller's PATH (the PATH the run will use), to an absolute path and then judged by the same rule as an
+# absolute one; the path printed is that one, so the probe, the preflight and the run all name the same binary.
 bg_container_exe() {
-  local a skip=0 ver real std tst
+  local a skip=0 ver real std tst gt
   for a in "$@"; do
     if [ "$skip" -gt 0 ]; then skip=$((skip - 1)); continue; fi
     case "$a" in
@@ -1440,8 +1479,8 @@ bg_container_exe() {
       -n) skip=1; continue ;;
       -*) continue ;;
     esac
+    case "$a" in container) a=$(PATH="$bg_caller_path" type -P container 2>/dev/null) || return 1 ;; esac
     case "$a" in
-      container) ;;
       /*/container)   # decide BEFORE running anything: a script named container must not be run twice (--version, then for real)
         real=$(greadlink -f "$a" 2>/dev/null) || return 1
         std=$(command -v container 2>/dev/null); [ -n "$std" ] && std=$(greadlink -f "$std" 2>/dev/null)
@@ -1449,7 +1488,10 @@ bg_container_exe() {
         case "$real" in */Cellar/container/*) ;; *) [ -n "$real" ] && { [ "$real" = "$std" ] || [ "$real" = "$tst" ]; } || return 1 ;; esac ;;
       *) return 1 ;;
     esac
-    if command -v gtimeout >/dev/null 2>&1; then ver=$(gtimeout 20 "$a" --version 2>/dev/null | head -n 1); else ver=$("$a" --version 2>/dev/null | head -n 1); fi
+    # The command's own name resolves on the caller's PATH, as the real run will: gtimeout is found first (bgrun's PATH), then
+    # runs "$a" with PATH set to the caller's for that one child.
+    gt=$(type -P gtimeout 2>/dev/null) || gt=$(type -P timeout 2>/dev/null) || gt=
+    if [ -n "$gt" ]; then ver=$(PATH="$bg_caller_path" "$gt" 20 "$a" --version 2>/dev/null | head -n 1); else ver=$(PATH="$bg_caller_path" "$a" --version 2>/dev/null | head -n 1); fi
     case "$ver" in "container CLI version"*) printf '%s\n' "$a"; return 0 ;; esac
     return 1
   done
@@ -1485,15 +1527,21 @@ bg_container_preflight() {
   return 72
 }
 
+# bg_restore_caller_path: from here on PATH is the caller's, unchanged (the header's "PATH split"). Called only right before the
+# exec of the user's command (or of the guard that runs it); every bgrun helper is resolved to an absolute path first.
+bg_restore_caller_path() { PATH="$bg_caller_path"; export PATH; }
+
 # bg_container_guard_exec ARGS...: exec bin/bgrun-container-guard (next to the real bgrun file, not a symlink to it), which runs
 # the command as a child, relays its output, forwards signals and turns an XPC "Connection invalid" error reported with exit 0
 # into exit 70 (header). exec keeps bg's pid for the guard (the command is its child), so the slot locks and the long-run watcher follow the guard.
 bg_container_guard_exec() {
-  local self dir
+  local self dir py
   self=$(greadlink -f "$0" 2>/dev/null) || self=$0
   dir=$(cd "$(dirname "$self")" 2>/dev/null && pwd)
-  if [ -x "$dir/bgrun-container-guard" ] && command -v python3 >/dev/null 2>&1; then
-    exec python3 -I "$dir/bgrun-container-guard" -- "$@"
+  py=$(type -P python3 2>/dev/null) || py=
+  if [ -x "$dir/bgrun-container-guard" ] && [ -n "$py" ]; then
+    bg_restore_caller_path   # python3 was resolved above on bgrun's PATH; the guard's child (the command) gets the caller's
+    exec "$py" -I "$dir/bgrun-container-guard" -- "$@"
   fi
   echo "bg: bgrun-container-guard or python3 is missing; running the container command without the XPC check" >&2
   return 1
@@ -1571,11 +1619,14 @@ export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
 : > "$bg_mark" 2>/dev/null   # the run starts now (see the header): the watcher registers its deadline on seeing this
 export BGRUN_RUN_ID="$(gdate -u +%Y%m%dT%H%M%SZ)-$$"
 export BGRUN_RUN_START="$(gdate +%s)"
+# taskpolicy is a bgrun helper: resolved to an absolute path now, on bgrun's PATH, so the caller's PATH needs no /usr/sbin.
+bg_tp=$(type -P taskpolicy 2>/dev/null) || bg_tp=
 if [ -n "$bg_cexe" ]; then
-  if command -v taskpolicy >/dev/null 2>&1; then bg_container_guard_exec taskpolicy -c utility "$@"; else bg_container_guard_exec "$@"; fi
+  if [ -n "$bg_tp" ]; then bg_container_guard_exec "$bg_tp" -c utility "$@"; else bg_container_guard_exec "$@"; fi
 fi
-if command -v taskpolicy >/dev/null 2>&1; then
-  exec taskpolicy -c utility "$@"
+bg_restore_caller_path   # the user's command resolves and runs with the caller's PATH
+if [ -n "$bg_tp" ]; then
+  exec "$bg_tp" -c utility "$@"
 else
   exec "$@"
 fi
