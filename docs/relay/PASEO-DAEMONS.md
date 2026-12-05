@@ -30,17 +30,32 @@ Policy: full mesh among bigmac, mac, dann and vps-hub. vps-primary is never a so
 | bigmac | mac | added |
 | bigmac | dann | added |
 | mac | bigmac | added (password injected from `PASEO_BIGMAC_DAEMON_PASSWORD` via `sudo-secretspec run`, never argv) |
-| mac | vps-hub | blocked: mac already holds a `vps-primary` entry with the same serverId, so a second entry is `duplicate_host` |
+| mac | vps-hub | added, after replacing mac's stale `vps-primary` entry (same serverId made a second entry `duplicate_host`); see the restore record below |
 | mac | dann | added |
-| dann | bigmac | pending: needs D1.9a's three checks (with password, without password, connection-only probe from vps-primary) |
+| dann | bigmac | BLOCKED: D1.9a check 3 failed (a connection-only probe from vps-primary to bigmac:7263 succeeded, so the ACL does not deny it). Do not add until the ACL is fixed and the three checks pass |
 | dann | vps-hub | added |
 | dann | mac | added |
 | vps-hub | bigmac | existed |
 | vps-hub | mac | added |
 | vps-hub | dann | added |
 
-mac still holds a pre-existing `vps-primary` entry. It was left alone because vps-primary is deprecated and the
-entry predates this work.
+## Restore record: mac's removed `vps-primary` entry
+
+Removed from mac's saved hosts on 2026-12-05 (ADE lead ruling: vps-primary is deprecated and excluded). To restore, run
+`paseo --host wss://mac.greyhound-sidemirror.ts.net:7263 host add wss://vps-primary.greyhound-sidemirror.ts.net:7263 --label vps-primary`
+after `vps-hub` is removed from mac, because both share one serverId.
+
+| Field | Value |
+| --- | --- |
+| registrationId | `hst_c77a1bb4-4b9e-4eec-aa48-592c6dc0363d` |
+| label | vps-primary |
+| serverId | `srv_N-kMZYxz7uv1` |
+| target | `wss://vps-primary.greyhound-sidemirror.ts.net:7263` |
+| enabled / status when removed | true / online |
+| metadata | none |
+
+The same registrationId is the one bigmac holds for vps-hub, which is more evidence that saved-host state was copied
+between these daemons.
 
 ## Adding an edge that needs a password
 
