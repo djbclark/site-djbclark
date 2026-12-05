@@ -125,11 +125,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796275635,
-        "narHash": "sha256-XPdp8ZtI2/eLHBxUOYfYXeX5LfgV8d6/+VTCzOxsx2w=",
+        "lastModified": 1796506690,
+        "narHash": "sha256-6q0IFHOL6hsoDlfX9A0URaFPNFdBe/BOJ8pjOscp2N4=",
         "ref": "refs/heads/main",
-        "rev": "76086c66db47b501de37c5749b285e7b0af10d1b",
-        "revCount": 26,
+        "rev": "3e80c1d6c24e8686788e4207c76a8fe613c8f571",
+        "revCount": 28,
         "type": "git",
         "url": "https://forgejo.mit.edu/djbclark/paseo-nix"
       },
