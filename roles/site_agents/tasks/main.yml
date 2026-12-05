@@ -71,6 +71,7 @@
     dest: "{{ site_agents_cswap_plist }}"
     mode: "0644"
   register: _cswap_plist
+  when: site_agents_cswap_enabled | bool
 
 - name: Manage hibernate-disk-check LaunchAgent
   ansible.builtin.include_tasks: launchagent.yml
@@ -87,6 +88,7 @@
     _agent_plist_path: "{{ site_agents_cswap_plist }}"
     _agent_plist: "{{ _cswap_plist }}"
     _agent_script: "{{ site_agents_cswap_plist }}"
+  when: site_agents_cswap_enabled | bool
 
 - name: Assert aiuse binary is present
   ansible.builtin.stat:
