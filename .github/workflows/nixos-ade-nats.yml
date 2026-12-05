@@ -65,7 +65,7 @@ jobs:
           PYCODE
       - name: Build and exercise isolated broker VM
         run: nix build --no-link --print-build-logs "$BUILD_SOURCE/nixos#checks.x86_64-linux.ade-nats"
-      - name: Check the Google home-leg relay module (off by default; enabled form)
+      - name: Check the Google home-leg relay module (enabled on vps-hub, off elsewhere)
         # A published revision older than the check has no such attribute (a rollback build must not fail on it).
         if: ${{ hashFiles(inputs.published_master && 'build-source/nixos/tests/google-home-leg.nix' || 'nixos/tests/google-home-leg.nix') != '' }}
         run: nix build --no-link --print-build-logs "$BUILD_SOURCE/nixos#checks.x86_64-linux.google-home-leg"

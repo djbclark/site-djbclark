@@ -72,16 +72,17 @@
         pkgs = nixpkgs.legacyPackages.x86_64-linux;
       };
 
-      # services.google-proxy.homeLeg (modules/google-proxy.nix): off by default on both hosts, and the enabled form evaluates to
-      # the intended relay (Google-only filter, no secret in the store, both credential files, firewall rule). Build-only
-      # (no VM): see tests/google-home-leg.nix.
+      # services.google-proxy.homeLeg (modules/google-proxy.nix): enabled on vps-hub (2026-12-04) and off by default elsewhere
+      # (vps-primary as committed; vps-hub with the enable forced off). The committed vps-hub must evaluate to the intended relay
+      # (Google-only filter, no secret in the store, both credential files, firewall rule). Build-only (no VM): see
+      # tests/google-home-leg.nix.
       checks.x86_64-linux.google-home-leg = import ./tests/google-home-leg.nix {
         pkgs = nixpkgs.legacyPackages.x86_64-linux;
-        hubOff = self.nixosConfigurations.vps-hub;
-        primaryOff = self.nixosConfigurations.vps-primary;
-        hubOn = self.nixosConfigurations.vps-hub.extendModules {
-          modules = [ { services.google-proxy.homeLeg.enable = true; } ];
+        hubOff = self.nixosConfigurations.vps-hub.extendModules {
+          modules = [ { services.google-proxy.homeLeg.enable = nixpkgs.lib.mkForce false; } ];
         };
+        primaryOff = self.nixosConfigurations.vps-primary;
+        hubOn = self.nixosConfigurations.vps-hub;
       };
 
       # The tendcf CFEngine fork, built from source (pkgs/cfengine-tendcf.nix). Built by

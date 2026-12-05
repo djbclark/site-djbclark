@@ -343,7 +343,7 @@
   services.google-proxy = {
     publicInterface = "ens18";
     proxyIp = "91.90.82.78";
-    # Google-only relay to the home proxy on defeat (2026-12-05; operator-approved plan, PR 349).
+    # Google-only relay to the home proxy on defeat (2026-12-04; operator-approved plan, PR 349).
     # Secret: /etc/tinyproxy-home-upstream.auth (root 0600, written over ssh stdin).
     homeLeg.enable = true;
   };
