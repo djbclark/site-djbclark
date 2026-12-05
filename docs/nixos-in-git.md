@@ -16,7 +16,7 @@ Hetzner host, vps-primary, is retired from active service.
 
    ```bash
    git push origin master:deploy-vps-hub     # promote
-   ssh vps-hub systemctl start nixos-upgrade      # apply now (else the 04:00 run applies it)
+   ssh vps-hub-root systemctl start nixos-upgrade # apply now (else the 04:00 run applies it); root only for this step
    ```
 
    It is a fast-forward as long as nobody commits to the branch directly; do not.

@@ -102,10 +102,11 @@ session, 2026-10-15), so hits are not split across two caches.
 
 ## Operations
 
-1. Status: `ssh vps-hub 'systemctl status podman-gradle-cache; podman logs gradle-cache | tail'`;
+1. Status: `ssh vps-hub systemctl status podman-gradle-cache` (no root needed); logs (the container is root's):
+   `ssh vps-hub-root 'podman logs gradle-cache | tail'`;
    liveness `curl -s http://100.82.208.87:5071/healthz` (prints `ok`).
    `fleet-watch vps` already alerts on a failed unit (`units-failed`).
-2. Restart: `ssh vps-hub systemctl restart podman-gradle-cache`.
+2. Restart: `ssh vps-hub-root systemctl restart podman-gradle-cache`.
 3. Clear the cache: stop the unit, delete the contents of `/var/lib/gradle-cache`, start.
 4. Set or rotate the password: `sudo-secretspec set GRADLE_BUILD_CACHE_PASSWORD --reason ...`
    over stdin, then write `/var/lib/gradle-cache.env` on the VPS (mode 0600, root) with the

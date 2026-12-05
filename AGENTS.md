@@ -131,6 +131,11 @@ Topology background:
   mid-edit.
 - Site-specific facts (real hostnames, IPs, credentials-adjacent config)
   belong here, never in `stayturgid`.
+- **ssh host aliases default to the unprivileged user; root only via the explicit
+  `-root` alias (`vps-hub-root`, `defeat-root`, `pastebin-root`), and only for the step
+  that needs it** (operator ruling 2026-12-05: "the default should never be root"; a
+  `rex -S ssh://vps-hub` check once started a root-owned rex server). `vps-hub` is
+  `djbclark`; this is the one place the rule is written, other docs point here.
 
 ### Versioned deploy releases
 
