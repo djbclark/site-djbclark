@@ -120,5 +120,5 @@ the plain "handoff" and "second opinion" stay with the `handoff` skill and `acp-
 2. Build the checks on the runner: hyades-nix-build's `nix-build` workflow with `repo=https://forgejo.mit.edu/djbclark/paseo-nix.git`.
 3. Update the consumers on the runner too (`update=paseo-nix`, `attrs=none` to only lock; it prints the new `flake.lock`): vps-hub
    (`dir=nixos`, then promote, [nixos-in-git.md](nixos-in-git.md)); get.sipb.cloud is retired (2026-12-05) and no longer updated. Deploy only the pushed branch head (`~/CLAUDE.md` 36: rebuilds are shared).
-4. The Mac app updates itself (or `brew upgrade --cask paseo`). Keep the daemons on one version: the apps talk
-   to all three.
+4. Fork desktop builds disable the in-app updater. Upgrade them by installing a verified fork build by hand.
+   Keep the daemons on one version so the apps can talk to each host.
