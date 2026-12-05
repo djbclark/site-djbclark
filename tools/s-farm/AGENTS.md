@@ -39,6 +39,10 @@ not permitted`. That failure is intended. Do not work around it with
    project in `~/src`, which is as writable as ever.
 3. To see the state: `ls -lO ~/s` shows `uchg`; `xattr -p com.djbclark.sfarm ~/s`
    prints a note naming the tool; `just -f ~/s/justfile status` reports both.
+4. If the xattr is lost (restore, copy, sync) but every farm directory is still
+   locked and nothing in it is foreign, `just` re-adopts the farm and rewrites the
+   marker (2026-12-05). A farm with foreign entries or unlocked directories is
+   still refused: move those away first.
 
 ## How it is built
 
