@@ -49,16 +49,17 @@ also need the daemon password described in the
 The former single grant `* -> * ip *` was split three ways, keeping all other access as it was:
 
 1. `* -> *` on every TCP port except 3333 and 7263, plus all UDP and ICMP (grant `ip: "*"` means TCP, UDP and ICMP).
-2. `* -> ipset:all-but-mac` on tcp 7263 and 3333: the other Paseo daemon (vps-hub; get is retired) stays reachable.
+2. `* -> ipset:all-but-bigmac` on tcp 7263 and 3333: the other Paseo daemons (vps-hub; get is retired) stay reachable.
    The vps-hub daemon is at `https://vps-hub.greyhound-sidemirror.ts.net:7263`.
-   The ipset lists the tailnet ranges and the approved subnet and app-connector routes, minus the Mac;
+   The ipset lists the tailnet ranges and the approved subnet and app-connector routes, minus bigmac;
    **add any newly approved subnet route to it.**
-3. `ipset:paseo-mac-clients -> ipset:mac` on tcp 7263 and 3333: this Mac, the operator's other Mac
-   (`defeat`), the Paseo Android phones (s24, t2e, hd8, p7a) and the operator's Windows PC, IPv4 and IPv6.
-   vps-hub is also in this set on IPv4 and IPv6. vps-primary remains deprecated and its deny tests still
-   cover both Mac ports. **A new client device of this daemon needs its two addresses added here.**
-   After the bigmac migration, check its Tailscale addresses and update both `ipset:mac` and
-   `ipset:paseo-mac-clients` if they change. D1.9a daemon password authentication still applies.
+3. `ipset:paseo-bigmac-clients -> ipset:bigmac` on tcp 7263 and 3333: bigmac itself, the other Mac `mac`
+   (admitted 2026-12-05), `defeat`, the Paseo Android phones (s24, t2e, hd8, p7a, m11), the operator's Windows PC
+   and `dann` (keeper wake route), IPv4 and IPv6. vps-hub is also in this set on IPv4 and IPv6. vps-primary
+   is not in it and is denied on both ports (D1.9a check 3, verified 2026-12-05 after the ACL fix).
+   **A new client device of this daemon needs its two addresses added here.**
+   If bigmac's Tailscale addresses change again, update both `ipset:bigmac` and
+   `ipset:paseo-bigmac-clients`. D1.9a daemon password authentication still applies.
 
 The policy carries `tests` (allowed phones accept, vps-primary and another user's device deny, Funnel and ssh
 paths still accept), so the admin API rejects an edit that breaks them. The policy before and after, with
@@ -97,8 +98,8 @@ once **both** controls are active:
    - Prerequisite: `dann.dclark.us` must first be joined to the `greyhound-sidemirror.ts.net` tailnet (as of
      2026-11-28 it is not yet a tailnet peer).
    - Copy the latest policy in `site-private-djbclark/tailscale/`, add `dann`'s Tailscale IPv4 and IPv6
-     addresses to `hosts` and `ipset:paseo-mac-clients`, and add a `tests` entry asserting `dann` accepts
-     `mac:7263` while `vps-primary` STILL denies `mac:7263` and `mac:3333`.
+     addresses to `hosts` and `ipset:paseo-bigmac-clients`, and add a `tests` entry asserting `dann` accepts
+     `bigmac:7263` while `vps-primary` STILL denies `bigmac:7263` and `bigmac:3333`.
    - Validate via `/acl/validate` first, then apply `/acl` (saving before/after policies and ETags in
      `site-private-djbclark/tailscale/`).
 3. **Required 3-part verification gate before enabling unattended keeper wakes:**

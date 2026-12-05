@@ -17,7 +17,8 @@ grok-bot-box, pastebin, pastebin-1, get.
 vps-hub and vps-primary are separate boxes with separate processes. Their `~/.paseo/daemon-keypair.json` files carry the
 identical mtime (2026-10-18 16:17:40.885406671), so vps-hub was cloned from vps-primary's Paseo state and both daemons
 share one identity. Consequence: a daemon cannot hold both as saved hosts (`duplicate_host`), and an identity pin on
-`srv_N-kMZYxz7uv1` is satisfied by either box. Fix is the operator's decision; nothing was changed on either box.
+`srv_N-kMZYxz7uv1` is satisfied by either box. The operator ruled 2026-12-05 that the vps-primary daemon is for Paseo
+test use and is to be ignored; nothing was changed on either box.
 
 ## Saved-host edges (source holds target)
 
@@ -32,7 +33,7 @@ Policy: full mesh among bigmac, mac, dann and vps-hub. vps-primary is never a so
 | mac | bigmac | added (password injected from `PASEO_BIGMAC_DAEMON_PASSWORD` via `sudo-secretspec run`, never argv) |
 | mac | vps-hub | added, after replacing mac's stale `vps-primary` entry (same serverId made a second entry `duplicate_host`); see the restore record below |
 | mac | dann | added |
-| dann | bigmac | BLOCKED: D1.9a check 3 failed (a connection-only probe from vps-primary to bigmac:7263 succeeded, so the ACL does not deny it). Do not add until the ACL is fixed and the three checks pass |
+| dann | bigmac | added 2026-12-05 after the D1.9a ACL fix and its three checks (strict TLS `wss://`; password from `PASEO_BIGMAC_DAEMON_PASSWORD` via `sudo-secretspec run`, never argv); online |
 | dann | vps-hub | added |
 | dann | mac | added |
 | vps-hub | bigmac | existed |
@@ -63,8 +64,13 @@ between these daemons.
 That puts it in argv. Use a script that builds the URI in-process from an environment variable supplied by
 `sudo-secretspec run`, and calls `client.addHost` from `@getpaseo/client`. Print only the registration id and status.
 
-## Open finding for the operator
+## Resolved finding: vps-primary could reach bigmac:7263
 
-Connection-only probes (`nc -z`) from dann and from vps-primary to `bigmac:7263` both succeed. D1.9a says the ACL
-denies vps-primary to bigmac, so at TCP level it does not. The daemon password still rejects an unauthenticated
-session, but the network-level isolation described in D1.9 does not currently hold. No ACL change was made.
+A connection-only probe (`nc -z`) from vps-primary to `bigmac:7263` succeeded at first, so the ACL did not deny it as
+D1.9a requires. The operator approved an ACL fix on 2026-12-05 (`docs/paseo.md`, ipsets `ipset:bigmac`,
+`ipset:paseo-bigmac-clients`, `ipset:all-but-bigmac`). The three D1.9a checks then passed: vps-primary to bigmac 7263 and
+3333 denied on IPv4 and IPv6; dann with the password lists hosts over strict TLS; dann without or with a wrong password is
+refused. vps-hub and mac still reach bigmac. dann to bigmac was added after that.
+
+All 12 edges of the four-daemon mesh now exist. The vps-primary daemon is for Paseo test use (operator ruling
+2026-12-05): leave it alone and keep it out of the mesh.
