@@ -129,3 +129,39 @@ Tailscale's rules: restart tailscaled right after it.
    relay) is optional at start: without a tailscale address the proxy still comes up on the public one. The :443/:80 redirects
    live in their own nat chain `hyades-dnat`, rebuilt on every firewall start, so a changed `proxyIp` or `wellKnownPorts` leaves no
    stale rule.
+
+## 6. Home leg: Google CSE from the household address (option `services.google-proxy.homeLeg`)
+
+1. **What it is.** An optional second unit in `nixos/modules/google-proxy.nix`, off by default (`services.google-proxy.homeLeg.enable = false`),
+   so vps-primary and a vps-hub that does not enable it are unchanged. Enabled, it runs `tinyproxy-home-relay`: a Google-only relay on a
+   public port (default `26368`) that forwards every CONNECT, with `Upstream http`, to a tinyproxy on the home server `defeat` (tailnet
+   `100.94.98.43`, port `26380`, bound to the tailnet address only). Google then sees the household's address, not this host's or MIT's.
+   The home proxy itself is not in this repo; its install and the SearXNG routing (`SEARXNG_GOOGLE_EGRESS_PROXIES`, only the `google cse`
+   engine) are in firecrawl-hyades.
+2. **Controls on the relay.** The same layers as leg A, with a narrower list:
+   1. firewall: TCP port 26368 accepts only the Hyades egress address `18.4.60.84`, with `connlimit` 20 and a `hashlimit` of 20 new
+      connections per second (burst 40); there is no DNAT, the port is used directly;
+   2. tinyproxy: `Allow 18.4.60.84`, HTTP basic auth (user `hyades`, the existing `/etc/tinyproxy-google.auth`, the same credential as
+      leg A), `ConnectPort 443`, `FilterDefaultDeny Yes` and only `^google\.com$`, `^www\.google\.com$` and `^cse\.google\.com$` (three
+      hosts, not the shared `allowedHosts` list: widen it by copying a pattern, never wholesale). `ConnectPort 443` limits CONNECT only: an
+      authenticated plain-HTTP request to one of those three hosts on another port passes the filter, so the home proxy's own
+      port rule is the second gate;
+   3. it binds the public address only (read from the interface at start) and does not listen on the tailnet;
+   4. the unit has the hardening block of `tinyproxy-google` (`DynamicUser`, no capabilities, `ProtectSystem=strict`, 128 MiB, syscall
+      filter), `Timeout 30` and `MaxClients 8`; access log `journalctl -u tinyproxy-home-relay`.
+3. **Two credentials, neither in the Nix store or in argv.** Hyades to the relay uses `/etc/tinyproxy-google.auth`; the relay to the home
+   proxy uses its own file `/etc/tinyproxy-home-upstream.auth` (root 0600, exactly one line of letters and digits; sudo-secretspec key
+   `FIRECRAWL_HOME_PROXY_AUTH`), so a leak at home does not open legs A or B. systemd `LoadCredential` hands both files to the unit; the
+   start script writes `BasicAuth` and `Upstream http hyades:SECRET@100.94.98.43:26380` into a config under the unit's 0700 runtime
+   directory. The unit refuses to start when either file is missing or malformed, so it is never an open or half-configured relay.
+4. **Failure behaviour (strict single leg).** There is no failover in this unit. With the home host or its internet down, the relay's
+   connect to the home address hangs and a SearXNG request times out; with only the home proxy process down, the relay answers 500 at once.
+   Whether the datacenter legs take over is SearXNG's per-engine list, not this module.
+5. **Operating it.**
+   1. Status: `systemctl is-active tinyproxy-home-relay`; listener: `ss -ltn 'sport = :26368'` shows only the public address.
+   2. Stop (Google then fails fast): `systemctl stop tinyproxy-home-relay`. Remove: set `homeLeg.enable = false`, promote, delete the
+      secret file.
+   3. `hyades-watch`: the relay is the extra unit of vps-hub's `HYADES_WATCH_PROXY_HOSTS` entry (`host:unit:extra-unit`), not a separate
+      leg entry, because it carries only Google traffic and would trip `leg-silent`.
+   4. `nix build ./nixos#checks.x86_64-linux.google-home-leg` (CI runs it; `nixos/tests/google-home-leg.nix`) asserts that the option
+      is off in the committed hosts and that the enabled form has the filter, firewall rules and credentials and no secret in the store.
