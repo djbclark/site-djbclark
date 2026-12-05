@@ -26,6 +26,10 @@
 # cannot reach MIT at all (it is only a Tailscale exit node). The tailnet reaches
 # 18.0.0.0/8 via the subnet route on pastebin.xvm.mit.edu (100.104.212.89). The table-100
 # rule stays as a cheap guard in case an 18/8 route ever returns.
+#
+# 2026-12-05: `services.google-proxy.homeLeg` (off by default) adds a second unit, tinyproxy-home-relay: a Google-only relay on
+# its own public port that forwards every CONNECT to a tinyproxy on the home server over the tailnet, so Google CSE leaves from
+# the household's address (docs/google-proxy-vps-primary.md section 6).
 { config, pkgs, lib, ... }:
 let
   cfg = config.services.google-proxy;
@@ -159,6 +163,69 @@ let
     } > "$RUNTIME_DIRECTORY/tinyproxy.conf"
     exec ${pkgs.tinyproxy}/bin/tinyproxy -d -c "$RUNTIME_DIRECTORY/tinyproxy.conf"
   '';
+
+  # Home leg relay (cfg.homeLeg). Google hosts only: this relay carries nothing else, so nothing else is allowed.
+  home = cfg.homeLeg;
+  homeHosts = [
+    "^google\\.com$"
+    "^www\\.google\\.com$"
+    "^cse\\.google\\.com$"
+  ];
+  homeFilterFile = pkgs.writeText "tinyproxy-home-relay.filter" (lib.concatStringsSep "\n" homeHosts + "\n");
+
+  # No secret here: the store is world-readable. BasicAuth and Upstream lines are appended at start from the credential files.
+  homeBaseConf = pkgs.writeText "tinyproxy-home-relay.base.conf" ''
+    Port ${toString home.port}
+    Allow ${hyadesEgress}
+    Timeout 30
+    MaxClients 8
+    ConnectPort 443
+    Filter "${homeFilterFile}"
+    FilterType ere
+    FilterURLs Off
+    FilterCaseSensitive Off
+    FilterDefaultDeny Yes
+    DisableViaHeader Yes
+    Syslog On
+    LogLevel Info
+  '';
+
+  homeStart = pkgs.writeShellScript "tinyproxy-home-relay-start" ''
+    set -eu
+    ip=$(${pkgs.iproute2}/bin/ip -4 -o addr show dev ${publicInterface} scope global \
+      | ${pkgs.gawk}/bin/awk '{ sub(/\/.*/, "", $4); print $4; exit }')
+    [ -n "$ip" ] || { echo "tinyproxy-home-relay: no IPv4 address on ${publicInterface}" >&2; exit 1; }
+    # Hyades -> this relay: the same credential as the primary leg (/etc/tinyproxy-google.auth, one secret per line).
+    cred="$CREDENTIALS_DIRECTORY/proxyauth"
+    [ -s "$cred" ] || { echo "tinyproxy-home-relay: no proxy credential (/etc/tinyproxy-google.auth)" >&2; exit 1; }
+    # This relay -> the home proxy: its own secret (/etc/tinyproxy-home-upstream.auth, root 0600, exactly one line of letters
+    # and digits), so a leak of the home credential does not open the datacenter legs. Never in the store or in argv: it goes
+    # into the config under the unit's private 0700 runtime directory.
+    homecred="$CREDENTIALS_DIRECTORY/homeauth"
+    [ -s "$homecred" ] || { echo "tinyproxy-home-relay: no home credential (/etc/tinyproxy-home-upstream.auth)" >&2; exit 1; }
+    home_secret=""
+    n=0
+    while IFS= read -r s || [ -n "$s" ]; do
+      case "$s" in
+        ""|*[!A-Za-z0-9]*) echo "tinyproxy-home-relay: /etc/tinyproxy-home-upstream.auth must hold one secret (letters and digits)" >&2; exit 1 ;;
+      esac
+      n=$((n + 1))
+      if [ "$n" -eq 1 ]; then home_secret=$s; fi
+    done < "$homecred"
+    [ "$n" -eq 1 ] || { echo "tinyproxy-home-relay: /etc/tinyproxy-home-upstream.auth must hold exactly one line" >&2; exit 1; }
+    {
+      cat ${homeBaseConf}
+      while IFS= read -r s || [ -n "$s" ]; do
+        case "$s" in
+          ""|*[!A-Za-z0-9]*) echo "tinyproxy-home-relay: /etc/tinyproxy-google.auth must hold one secret (letters and digits) per line" >&2; exit 1 ;;
+        esac
+        echo "BasicAuth hyades $s"
+      done < "$cred"
+      echo "Upstream http hyades:$home_secret@${home.upstream}"
+      echo "Listen $ip"
+    } > "$RUNTIME_DIRECTORY/tinyproxy.conf"
+    exec ${pkgs.tinyproxy}/bin/tinyproxy -d -c "$RUNTIME_DIRECTORY/tinyproxy.conf"
+  '';
 in
 {
   # Per-host values (2026-11-09, for the vps-hub leg). The defaults are vps-primary's, so importing this module there
@@ -174,9 +241,25 @@ in
       default = "2.28.231.104";
       description = "Public IPv4 Hyades connects to (only used for the :443/:80 redirect; the listener reads the interface).";
     };
+
+    # 2026-12-05. Off by default: vps-primary and a host that does not set it are unchanged.
+    homeLeg = {
+      enable = lib.mkEnableOption "the Google-only relay unit (tinyproxy-home-relay) that forwards to the home proxy over the tailnet";
+      upstream = lib.mkOption {
+        type = lib.types.str;
+        default = "100.94.98.43:26380";
+        example = "100.94.98.43:26380";
+        description = "IPv4 address and port of the home tinyproxy (tailnet address of the home host, `defeat`).";
+      };
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 26368;
+        description = "Public TCP port of the relay on the public interface; reachable from the Hyades egress address only.";
+      };
+    };
   };
 
-  config = {
+  config = lib.mkMerge [ {
     systemd.services.tinyproxy-google = {
       description = "Allowlisted CONNECT proxy for Hyades SearXNG engine egress (${config.networking.hostName} leg)";
       wantedBy = [ "multi-user.target" ];
@@ -290,5 +373,71 @@ in
         '';
       };
     };
-  };
+  }
+
+  (lib.mkIf home.enable {
+    assertions = [
+      {
+        assertion = builtins.match "[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+:[0-9]+" home.upstream != null;
+        message = "services.google-proxy.homeLeg.upstream must be IPv4:port (it is written into the tinyproxy config).";
+      }
+      {
+        assertion = !(builtins.elem home.port ([ port ] ++ wellKnownPorts));
+        message = "services.google-proxy.homeLeg.port must differ from the primary leg's ports.";
+      }
+    ];
+
+    # Same shape and hardening as tinyproxy-google. Differences: two credential files, no tailnet listener (the relay only dials
+    # out to the home proxy), and an upstream, so a CONNECT leaves from the home address, not this host's.
+    systemd.services.tinyproxy-home-relay = {
+      description = "Google-only CONNECT relay to the home proxy for Hyades SearXNG (${config.networking.hostName})";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network-online.target" "tailscaled.service" "hyades-public-return-path.service" ];
+      wants = [ "network-online.target" "tailscaled.service" "hyades-public-return-path.service" ];
+      unitConfig = {
+        StartLimitIntervalSec = 900;
+        StartLimitBurst = 5;
+      };
+      serviceConfig = {
+        ExecStart = homeStart;
+        Restart = "on-failure";
+        RestartSec = "10s";
+        DynamicUser = true;
+        RuntimeDirectory = "tinyproxy-home-relay";
+        RuntimeDirectoryMode = "0700";
+        # systemd refuses to start the unit when either file is missing: never an open or half-configured relay.
+        LoadCredential = [
+          "proxyauth:/etc/tinyproxy-google.auth"
+          "homeauth:/etc/tinyproxy-home-upstream.auth"
+        ];
+        MemoryMax = "128M";
+        NoNewPrivileges = true;
+        CapabilityBoundingSet = "";
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        PrivateDevices = true;
+        ProtectKernelTunables = true;
+        ProtectControlGroups = true;
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_UNIX"
+          "AF_NETLINK" # `ip addr` in the start script
+        ];
+        SystemCallFilter = [ "@system-service" ];
+      };
+    };
+
+    # The relay port is used directly (no DNAT). Source address, connection cap and new-connection rate limit, like leg A.
+    networking.firewall.extraCommands = ''
+      iptables -A nixos-fw -i ${publicInterface} -p tcp -s ${hyadesEgress} --dport ${toString home.port} \
+        -m connlimit --connlimit-above 20 --connlimit-mask 32 -j DROP
+      iptables -A nixos-fw -i ${publicInterface} -p tcp -s ${hyadesEgress} --dport ${toString home.port} \
+        -m conntrack --ctstate NEW \
+        -m hashlimit --hashlimit-name ghomeleg --hashlimit-mode srcip \
+        --hashlimit-above 20/second --hashlimit-burst 40 -j DROP
+      iptables -A nixos-fw -i ${publicInterface} -p tcp -s ${hyadesEgress} --dport ${toString home.port} -j nixos-fw-accept
+    '';
+  })
+  ];
 }

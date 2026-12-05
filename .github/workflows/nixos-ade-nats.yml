@@ -65,6 +65,8 @@ jobs:
           PYCODE
       - name: Build and exercise isolated broker VM
         run: nix build --no-link --print-build-logs "$BUILD_SOURCE/nixos#checks.x86_64-linux.ade-nats"
+      - name: Check the Google home-leg relay module (off by default; enabled form)
+        run: nix build --no-link --print-build-logs "$BUILD_SOURCE/nixos#checks.x86_64-linux.google-home-leg"
       - name: Build the exact published host configuration
         run: nix build --print-build-logs "$BUILD_SOURCE/nixos#nixosConfigurations.$TARGET_HOST.config.system.build.toplevel" --out-link "$RUNNER_TEMP/hub-system"
       - name: Export custom CI-built closure for build-free deployment
