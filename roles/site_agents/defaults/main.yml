@@ -40,6 +40,12 @@ site_agents_hibernate_log: "{{ site_agents_state_dir }}/hibernate-disk-check.log
 site_agents_hibernate_error_log: "{{ site_agents_state_dir }}/hibernate-disk-check.error.log"
 
 # --- cswap-auto --------------------------------------------------------------
+# Off by default (operator ruling 2026-12-05: Claude accounts are chosen by
+# djbclark-ade routing, not by cswap auto-switching). false = this role neither
+# renders the plist nor loads the job, so a re-run never reloads it. It does
+# NOT boot out or delete an already-installed job: that was done by hand
+# (launchctl disable + bootout) and the live plist is left alone.
+site_agents_cswap_enabled: false
 site_agents_cswap_label: "com.{{ site_ns }}.cswap-auto"
 site_agents_cswap_plist: >-
   {{ site_agents_launchagents_dir }}/{{ site_agents_cswap_label }}.plist

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `roles/site_agents`: new `site_agents_cswap_enabled` (default `false`); the cswap-auto LaunchAgent plist is no longer rendered and the job is not loaded, so a re-run of the role never reloads it (operator ruling 2026-12-05: Claude accounts are chosen by djbclark-ade routing, not cswap auto-switching). The role does not boot out or delete an already-installed job; the live job was stopped and disabled by hand. (2026-12-05)
 - ci(sync-tracked-issues): grant the job `issues: read` so `GITHUB_TOKEN` search can see issues, not only pull requests. (2026-11-25)
 - ci(sync-tracked-issues): pass the Search API query as a URL-encoded path and drop any pull requests that still appear, so `is:issue` cannot be lost the way `gh api -f q=...` did in the first Actions dry run. (2026-11-25)
 - ci(sync-tracked-issues): paginate GitHub issue search (100 results per page) up to the Search API's 1,000-result ceiling, and log a warning if that ceiling is hit, so the nightly job no longer silently drops matches past the first 100. (2026-11-25)
