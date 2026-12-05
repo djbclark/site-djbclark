@@ -133,7 +133,8 @@ Tailscale's rules: restart tailscaled right after it.
 ## 6. Home leg: Google CSE from the household address (option `services.google-proxy.homeLeg`)
 
 1. **What it is.** An optional second unit in `nixos/modules/google-proxy.nix`, off by default (`services.google-proxy.homeLeg.enable = false`),
-   so vps-primary and a vps-hub that does not enable it are unchanged. Enabled, it runs `tinyproxy-home-relay`: a Google-only relay on a
+   so vps-primary is unchanged. vps-hub enables it in `nixos/vps-hub/configuration.nix` (2026-12-04).
+   Enabled, it runs `tinyproxy-home-relay`: a Google-only relay on a
    public port (default `26368`) that forwards every CONNECT, with `Upstream http`, to a tinyproxy on the home server `defeat` (tailnet
    `100.94.98.43`, port `26380`, bound to the tailnet address only). Google then sees the household's address, not this host's or MIT's.
    The home proxy itself is not in this repo; its install and the SearXNG routing (`SEARXNG_GOOGLE_EGRESS_PROXIES`, only the `google cse`
@@ -159,9 +160,13 @@ Tailscale's rules: restart tailscaled right after it.
    Whether the datacenter legs take over is SearXNG's per-engine list, not this module.
 5. **Operating it.**
    1. Status: `systemctl is-active tinyproxy-home-relay`; listener: `ss -ltn 'sport = :26368'` shows only the public address.
-   2. Stop (Google then fails fast): `systemctl stop tinyproxy-home-relay`. Remove: set `homeLeg.enable = false`, promote, delete the
-      secret file.
+   2. Stop (Google then fails fast): `systemctl stop tinyproxy-home-relay` (lasts only until the next switch or reboot). Remove: set
+      `homeLeg.enable = false` and, in the same commit, return the check to the off form (`nixos/flake.nix`: `hubOff` the committed
+      vps-hub, `hubOn` an `extendModules` with `homeLeg.enable = true`; drop or retarget `onOk` in `nixos/tests/google-home-leg.nix`),
+      because the check requires the relay on the committed vps-hub; then promote and delete the secret file.
    3. `hyades-watch`: the relay is the extra unit of vps-hub's `HYADES_WATCH_PROXY_HOSTS` entry (`host:unit:extra-unit`), not a separate
       leg entry, because it carries only Google traffic and would trip `leg-silent`.
    4. `nix build ./nixos#checks.x86_64-linux.google-home-leg` (CI runs it; `nixos/tests/google-home-leg.nix`) asserts that the option
-      is off in the committed hosts and that the enabled form has the filter, firewall rules and credentials and no secret in the store.
+      is off in vps-primary as committed and in vps-hub with the enable forced off (`extendModules`, `mkForce`), and that the committed
+      vps-hub, which enables it, has the relay unit, the filter, the firewall rules (26368 from 18.4.60.84 only) and credentials and no
+      secret in the store.

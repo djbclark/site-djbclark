@@ -343,6 +343,9 @@
   services.google-proxy = {
     publicInterface = "ens18";
     proxyIp = "91.90.82.78";
+    # Google-only relay to the home proxy on defeat (2026-12-04; operator-approved plan, PR 349).
+    # Secret: /etc/tinyproxy-home-upstream.auth (root 0600, written over ssh stdin).
+    homeLeg.enable = true;
   };
 
   # Keep rollbacks (14 days of generations) but bound disk use.

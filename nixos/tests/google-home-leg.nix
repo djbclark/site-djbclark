@@ -1,8 +1,10 @@
 # Build-time check for services.google-proxy.homeLeg (nixos/modules/google-proxy.nix). No VM: it evaluates the module in
 # three configurations and greps the generated files.
-#   1. vps-hub and vps-primary as committed: no relay unit, no relay port in the firewall rules (the option is off by default).
-#   2. vps-hub with homeLeg.enable: the unit, its config, its start script, its credentials and its firewall rules are the
-#      reviewed ones, and no secret or upstream line is in the (world-readable) store config.
+#   1. Off: vps-primary as committed (the option's default) and vps-hub with homeLeg.enable forced off (extendModules, mkForce):
+#      no relay unit, no relay port in the firewall rules.
+#   2. On: vps-hub as committed (enabled in vps-hub/configuration.nix): the unit, its config, its start script, its credentials
+#      and its firewall rules (26368 from 18.4.60.84 only) are the reviewed ones, and no secret or upstream line is in the
+#      (world-readable) store config.
 { pkgs, hubOff, primaryOff, hubOn }:
 let
   lib = pkgs.lib;
@@ -13,8 +15,13 @@ let
     && !(primaryOff.config.systemd.services ? tinyproxy-home-relay)
     && !(lib.hasInfix "26368" hubOff.config.networking.firewall.extraCommands)
     && !(lib.hasInfix "26368" primaryOff.config.networking.firewall.extraCommands);
+  onOk =
+    hubOn.config.services.google-proxy.homeLeg.enable
+    && (hubOn.config.systemd.services ? tinyproxy-home-relay)
+    && lib.hasInfix "--dport 26368" hubOn.config.networking.firewall.extraCommands;
 in
 assert lib.assertMsg offOk "homeLeg must be off by default: tinyproxy-home-relay or port 26368 present without enable";
+assert lib.assertMsg onOk "vps-hub must have the home-leg relay: homeLeg.enable, tinyproxy-home-relay or the 26368 firewall rule is missing";
 # The enabled form must satisfy the module's own assertions and render a systemd unit (forces evaluation of both).
 assert lib.assertMsg (lib.all (a: a.assertion) hubOn.config.assertions) "homeLeg enabled: a NixOS assertion fails";
 pkgs.runCommand "google-home-leg-check"
