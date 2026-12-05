@@ -183,7 +183,7 @@ hosts:
       - {port: 5001,  bind: "*",         owner: unmanaged, service: superbrain-api, status: active,
          note: "SuperBrain FastAPI service. Moved 5000 -> 5001 on 2026-09-26: macOS AirPlay Receiver (ControlCenter) owns *:5000 and *:7000, so the launchd job crash-looped 9,082 times over 31 h (EADDRINUSE) while the 8443 funnel delivered YouTube WebSub pushes to AirPlay's 403. PORT env in the plist; tailscale serve 8443/api/youtube/webhook repointed to 5001."}
       - {port: 8443,  bind: "*",         owner: unmanaged, service: superbrain-websub-funnel, status: active,
-         note: "Dedicated Tailscale Funnel HTTPS listener for /api/youtube/webhook; must not replace the site HTTPS listener on 443"}
+         note: "Dedicated Tailscale Funnel HTTPS listener for /api/youtube/webhook; must not replace the site HTTPS listener on 443. 2026-12-05 (djbclark): the /api/youtube/webhook path was removed from mac's Serve (com.djbclark.superbrain is disabled here; bigmac publishes it); 8443 on mac now carries only the MCP paths"}
 
       # ── site: existing com.djbclark.* agents (no listeners) ──────────────
       # system-state-backup, hibernate-disk-check — no ports.
@@ -211,7 +211,8 @@ hosts:
       # ── third-party desktop apps (unmanaged; observed 2026-08-07 reconcile) ─
       - {port: 6463,  bind: "127.0.0.1", owner: unmanaged, service: discord-rpc,  status: active,
          note: "Discord desktop RPC/IPC listener"}
-      - {port: 23373, bind: "127.0.0.1", owner: unmanaged, service: beeper-desktop, status: active}
+      - {port: 23373, bind: "127.0.0.1", owner: unmanaged, service: beeper-desktop, status: active, must_be_up: false,
+         note: "2026-12-05 (djbclark): Beeper does not run on mac; its public Funnel route :10000 was removed from mac's Serve (bigmac publishes it)"}
       - {port: 58906, bind: "*",         owner: unmanaged, service: popclip,      status: active}
       - {port: 53,    bind: "*",         owner: unmanaged, service: colima-lima-dns, status: active,
          note: "limactl hostagent DNS for the colima VM"}
