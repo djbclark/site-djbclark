@@ -97,6 +97,15 @@ let
     "^nixos\\.org$"
     # devsearch (firecrawl-hyades, 2026-10-24): the GitHub search API for Firecrawl's developer search
     "^api\\.github\\.com$"
+    # Engine trial (2026-12-04, operator's call: terms of Brave web, Startpage, Mojeek, Qwant and Yandex forbid automated use;
+    # Marginalia's API wants a key). Marginalia API, Brave, Startpage, Mojeek, Qwant (API + site), Yandex.
+    "^api2\\.marginalia-search\\.com$"
+    "^search\\.brave\\.com$"
+    "^www\\.startpage\\.com$"
+    "^www\\.mojeek\\.com$"
+    "^api\\.qwant\\.com$"
+    "^www\\.qwant\\.com$"
+    "^yandex\\.com$"
   ];
 
   filterFile = pkgs.writeText "tinyproxy-google.filter" (lib.concatStringsSep "\n" allowedHosts + "\n");
