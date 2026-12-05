@@ -32,6 +32,7 @@ jobs:
           set -euo pipefail
           nix eval --json --no-update-lock-file --no-write-lock-file \
             --apply 'cfg: {
+              hostName = cfg.networking.hostName;
               platform = cfg.nixpkgs.hostPlatform.system;
               casks = map (cask: cask.name) cfg.homebrew.casks;
               cleanup = cfg.homebrew.onActivation.cleanup;
@@ -40,7 +41,8 @@ jobs:
               nativeMapping = cfg.system.keyboard.enableKeyMapping;
               mappings = cfg.system.keyboard.userKeyMapping;
             }' "path:.#darwinConfigurations.$EXAMPLE_HOST.config" |
-          jq -e --arg platform "$EXPECTED_PLATFORM" '
+          jq -e --arg platform "$EXPECTED_PLATFORM" --arg host "$EXAMPLE_HOST" '
+            .hostName == $host and
             .platform == $platform and
             .casks == ["karabiner-elements"] and
             .cleanup == "none" and

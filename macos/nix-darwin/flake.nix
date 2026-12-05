@@ -9,10 +9,11 @@
 
   outputs = { nix-darwin, ... }:
     let
-      example = system: nix-darwin.lib.darwinSystem {
+      example = hostName: system: nix-darwin.lib.darwinSystem {
         modules = [
           ./karabiner.nix
           {
+            networking.hostName = hostName;
             nixpkgs.hostPlatform = system;
             system.primaryUser = "admin";
             system.stateVersion = 6;
@@ -22,8 +23,8 @@
     in {
       darwinModules.karabiner = import ./karabiner.nix;
       darwinConfigurations = {
-        example-arm = example "aarch64-darwin";
-        example-intel = example "x86_64-darwin";
+        example-arm = example "example-arm" "aarch64-darwin";
+        example-intel = example "example-intel" "x86_64-darwin";
       };
     };
 }
