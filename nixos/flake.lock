@@ -138,6 +138,23 @@
         "url": "https://forgejo.mit.edu/djbclark/paseo-nix"
       }
     },
+    "rex": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796314905,
+        "narHash": "sha256-XsMHbwTwIsvGv53ffvOh1uXjt6u3FiDJWQxrCCQEXO0=",
+        "type": "tarball",
+        "url": "https://pkgs.superlogical.com/rex/nix/stable/1.0.1.tar.gz"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://pkgs.superlogical.com/rex/nix/stable.tar.gz"
+      }
+    },
     "root": {
       "inputs": {
         "athena-nixos": "athena-nixos",
@@ -146,6 +163,7 @@
         "nixathena": "nixathena",
         "nixpkgs": "nixpkgs",
         "paseo-nix": "paseo-nix",
+        "rex": "rex",
         "sudo-secretspec": "sudo-secretspec"
       }
     },

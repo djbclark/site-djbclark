@@ -50,6 +50,13 @@
     inputs.nixpkgs.follows = "nixpkgs";
   };
 
+  # Rex, Superlogical's terminal multiplexer (vps-hub/rex.nix, 2026-12-05): their prebuilt flake, channel stable. The lock holds the
+  # immutable release URL, so a release never changes under the lock; the weekly workflow moves it (nix flake update rex).
+  inputs.rex = {
+    url = "https://pkgs.superlogical.com/rex/nix/stable.tar.gz";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+
   # disko: vps-hub's declarative disk layout, used by nixos-anywhere (2026-11-08).
   inputs.disko = {
     url = "github:nix-community/disko";
@@ -65,6 +72,7 @@
       sudo-secretspec,
       disko,
       bot-briefs,
+      rex,
       ...
     }:
     {
@@ -109,7 +117,7 @@
       # vps-hub (Contabo, 2026-11-08): a clone of vps-primary minus its secrets and identity; installed
       # with nixos-anywhere. sudo-secretspec added 2026-11-09 (vps-hub/sudo-secretspec.nix).
       nixosConfigurations.vps-hub = nixpkgs.lib.nixosSystem {
-        specialArgs = { inherit paseo-nix bot-briefs; };
+        specialArgs = { inherit paseo-nix bot-briefs rex; };
         modules = [
           athena-nixos.nixosModules.default
           paseo-nix.nixosModules.default
