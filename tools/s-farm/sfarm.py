@@ -234,6 +234,12 @@ def guard(farm, src):
     if marker(farm) is None and any(farm.iterdir()):
         _, foreign, dirs = scan(farm, src)
         if foreign or dirs:
+            # A lost xattr (restore, copy, sync) leaves a farm we made: no foreign entries
+            # and every real directory carries our lock flag. Re-adopt it; update rewrites the marker.
+            if not foreign and dirs and all(is_locked(farm / d) for d in dirs):
+                print(f"{farm}: {XATTR} xattr missing but every directory is locked and nothing is foreign; "
+                      "re-adopting as a farm", file=sys.stderr)
+                return
             sys.exit(
                 f"{farm} is not empty and is not marked as a farm ({XATTR} xattr missing); "
                 "refusing to touch it. Move its contents away first."
