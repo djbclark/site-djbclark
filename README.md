@@ -123,6 +123,40 @@ macOS provides a built-in Postfix MTA managed by launchd. It is configured to ru
 - **Verification**: `echo "Test" | mail -s "Test" $USER` and check `/var/mail/$USER`.
 - **Note**: Local delivery works out-of-the-box without additional configuration; no `sudo` modifications or passwordless exceptions are required.
 
+## Security review plugins (Trail of Bits)
+
+The [Trail of Bits skills marketplace](https://github.com/trailofbits/skills)
+(`trailofbits`, CC-BY-SA-4.0) is installed for Claude Code at **user scope**
+(declared in `~/.claude/settings.json`: `extraKnownMarketplaces.trailofbits` and
+`enabledPlugins["<name>@trailofbits"]`; plugin files in
+`~/.claude/plugins/cache/trailofbits/`). Installed 2026-12-04, unpinned (latest),
+at marketplace commit `149d7b21f4067765b82e67029730b42d228ef4b4`:
+
+`audit-context-building`, `static-analysis` (skills `codeql`, `sarif-parsing`,
+`semgrep`), `variant-analysis`, `differential-review`, `insecure-defaults`,
+`sharp-edges`, `supply-chain-risk-auditor`, `rust-review`, `c-review`,
+`constant-time-analysis`, `testing-handbook-skills` (15 skills, about 2.5k
+always-on tokens, the largest), `cvss-scoring`, `semgrep-rule-creator`,
+`vulnerability-triage-brocards`, `agentic-actions-auditor`.
+
+Each was read before install and has no hooks, MCP servers, LSP servers or
+telemetry (`claude plugin details NAME@trailofbits` shows `Hooks (0)`, `MCP
+servers (0)`). `supply-chain-risk-auditor` calls public registry APIs (OSV, npm,
+PyPI, deps.dev, GitHub, OpenSSF Scorecard) only when its collector script runs.
+**Deliberately not installed:** `fp-check` (Stop and SubagentStop prompt hooks in
+every session), `zeroize-audit` (bundles a Serena MCP server fetched with
+`uvx` from git), and the smart-contract, malware, reverse-engineering and
+mobile plugins. Re-audit before adding any of them.
+
+- **Update:** `claude plugin marketplace update trailofbits`, then
+  `claude plugin update NAME@trailofbits` for each plugin (restart sessions to
+  load). Re-check `claude plugin details` for new hooks or MCP servers after an
+  update, since an update can add them.
+- **Remove one:** `claude plugin uninstall NAME@trailofbits`.
+- **Remove all:** uninstall each plugin, then
+  `claude plugin marketplace remove trailofbits`.
+- **List:** `claude plugin list` (look for `@trailofbits`).
+
 ## Shareable tools
 
 - **[`tools/book-to-kb`](tools/book-to-kb/)** (MIT) — add a long technical book to
