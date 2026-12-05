@@ -160,8 +160,10 @@ Tailscale's rules: restart tailscaled right after it.
    Whether the datacenter legs take over is SearXNG's per-engine list, not this module.
 5. **Operating it.**
    1. Status: `systemctl is-active tinyproxy-home-relay`; listener: `ss -ltn 'sport = :26368'` shows only the public address.
-   2. Stop (Google then fails fast): `systemctl stop tinyproxy-home-relay`. Remove: set `homeLeg.enable = false`, promote, delete the
-      secret file.
+   2. Stop (Google then fails fast): `systemctl stop tinyproxy-home-relay` (lasts only until the next switch or reboot). Remove: set
+      `homeLeg.enable = false` and, in the same commit, return the check to the off form (`nixos/flake.nix`: `hubOff` the committed
+      vps-hub, `hubOn` an `extendModules` with `homeLeg.enable = true`; drop or retarget `onOk` in `nixos/tests/google-home-leg.nix`),
+      because the check requires the relay on the committed vps-hub; then promote and delete the secret file.
    3. `hyades-watch`: the relay is the extra unit of vps-hub's `HYADES_WATCH_PROXY_HOSTS` entry (`host:unit:extra-unit`), not a separate
       leg entry, because it carries only Google traffic and would trip `leg-silent`.
    4. `nix build ./nixos#checks.x86_64-linux.google-home-leg` (CI runs it; `nixos/tests/google-home-leg.nix`) asserts that the option
