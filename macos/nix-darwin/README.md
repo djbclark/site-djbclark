@@ -45,14 +45,13 @@ any operator-approved `darwin-rebuild switch`.
 
 Keep the existing Mac's `~/.config/karabiner/karabiner.json` in place. Review
 any export for personal data, commands, paths, identifiers and private app
-rules. Store the real export and per-device overrides in the owner-controlled
-private inputs. Put credentials in SecretSpec and keep them out of Nix
-expressions, flake inputs and the Nix store.
+rules. The owner supplies the real export and per-device overrides separately
+as a private file outside every flake input and the Nix store. Keep any
+credentials in SecretSpec.
 
 On the receiving Mac, verify that native remapping is empty and that the
-device selectors match. Preserve the rescue profile for recovery. Choose
-one private file owner, either Home Manager with a reload strategy that
-accounts for Karabiner's directory watcher, or a user-owned activation copy
-with backup. Test that choice on a disposable Mac and check its reload and
-rollback behavior before migrating the live profiles. See the upstream
+device selectors match. Preserve the rescue profile for recovery. Rehearse
+installing the owner-provided file as the login user with a backup on a
+disposable Mac. Check that Karabiner reloads the file and can recover from
+the backup before requesting approval to enroll a real Mac. See the upstream
 [configuration file guide](https://karabiner-elements.pqrs.org/docs/manual/misc/configuration-file-path/).
