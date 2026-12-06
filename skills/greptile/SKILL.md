@@ -1,37 +1,46 @@
 ---
 name: greptile
-description: "Greptile (app.greptile.com) on this machine: the free Starter plan's credit budget and how reviews are spent, triggering and reading PR reviews, the API key held in sudo-secretspec, and which official Greptile skill fits a PR comment loop. Use when the user mentions Greptile, greptile.com, a Greptile review or score, @greptileai, or wants a second AI code review of a PR."
+description: "Greptile (app.greptile.com) on this machine: the Pro prepaid credit budget ($10/mo = 10 credits at $1/credit), review tier costs, triggering and reading PR reviews, the API key held in sudo-secretspec, the shared 18-tool local MCP proxy, and which official Greptile skill fits a PR comment loop. Use when the user mentions Greptile, greptile.com, a Greptile review or score, @greptileai, or wants a second AI code review of a PR."
 ---
 
 # Greptile
 
 Greptile is an AI code-review service (repository graph, PR comments, a 0-5 confidence score). Organization `frdminc`
-("Freedom Included") holds all 123 djbclark and frdminc repositories (2026-11-01).
+("Freedom Included") holds djbclark and frdminc repositories.
 
-## The budget comes first: free Starter plan
+## The budget comes first: Pro plan on $10/month prepaid credits (2026-12-06)
 
-**50 credits a month** (100 the first month), for one active developer; a Base review costs 1 credit, Plus 3, Apex 10, a TREX
-run 3 more. When credits run out, reviews pause until next month. Starter does **not** include CLI reviews, learning and
-custom context, the Knowledge Base, cross-repo context or analytics (those are Pro, $1 a credit). So (djbclark, 2026-11-01):
+Greptile is on **Pro** with **prepaid credits at $1/credit** (budgeted at **$10/month = 10 credits/month**, `Automatic recharge: false`,
+`djbclark` 2026-12-06). Exact credit costs (verified against `greptile.com/docs/account/billing-seats.md`):
 
-1. Automatic reviews are **off** organization-wide (dashboard: Settings → Code Review → Automatic reviews: Never; drafts off).
-   PR Summaries → "Update pull request description" is **off** too (2026-11-01): when on, Greptile appends ~4 KB of summary to the
+- **Base review** (PR or CLI): **1 credit** ($1) — 10 reviews per $10
+- **Plus review**: **3 credits** ($3) — never use unless djbclark asks
+- **Apex review**: **10 credits** ($10 — burns the whole monthly budget in 1 review) — never use unless djbclark asks
+- **Auto tier**: dynamically picks 1, 3, or 10 credits — keep Default tier locked to **Base**
+- **TREX run**: **+3 credits** on top of review — keep **OFF** unless djbclark asks
+- **Knowledge Base, Custom Rules/Memory, and MCP read/analytics tools**: **0 credits** (included with Pro)
+
+Policy (`djbclark`, 2026-12-06):
+
+1. Automatic reviews stay **off** organization-wide (dashboard: Settings → Code Review → Automatic reviews: Never; drafts off;
+   Default review tier: **Base**; TREX: off; Post Status Comments: off).
+   PR Summaries → "Update pull request description" stays **off**: when on, Greptile appends ~4 KB of summary to the
    PR body, which holds our `adversary-verdict:v1` marker; a quoted marker there could stall the lander or block a merge. Its
    summary goes in a comment instead.
-2. The djbclark-ade lander requests a Base review for its riskiest PRs only, after the adversary approves: at most 1 a day and
-   30 a month (`scripts/greptile-gate.py`; the lander keeps its count in `greptile-budget.json` in the lead's state dir). The rest of the month's credits are manual.
-3. Manual review of one PR: comment `@greptileai` on it. Use it for a PR that deserves a second opinion, not by habit.
-4. Base tier only; never `--plus`/`--apex` or TREX without djbclark asking.
-5. Greptile's free open-source program needs **50 or more GitHub stars** before you can apply (djbclark, 2026-11-01); none of
-   djbclark's repositories qualify, so do not send him to the form. Every review comes out of the free-plan budget above.
+2. Spend credits **selectively** (~1 Base review per day on the riskiest/most substantive PRs, manually via `@greptileai`,
+   `greptile-gate.py trigger`, or CLI `greptile review --agent`), so 10 credits stretch across the evaluation window and
+   produce comparable data alongside CodeRabbit Essentials + Codex/Cursor.
+3. Base tier only; never `--plus`/`--apex`, `Auto`, or TREX without djbclark asking.
+4. Greptile's free open-source program needs **50 or more GitHub stars** before you can apply (djbclark, 2026-11-01); none of
+   djbclark's repositories qualify. Every completed review comes out of the prepaid balance above.
 
 | Task | Use |
 |---|---|
 | Fix the Greptile comments on an open PR, check its status checks and description | the official skill `check-pr` |
-| Loop: trigger a review, fix, re-review until 5/5 and zero comments | the official skill `greploop` (spends a credit per round: count them) |
-| Read a PR's latest Greptile review status and score | `greptile-gate.py status PR` under `sudo-secretspec run` (below) |
-| Review a local branch with the CLI | not on the free plan; the CLI section below applies only on a paid (Pro) plan |
-| Greptile MCP tools | the shared proxy (8 review tools), once installed; see MCP below |
+| Loop: trigger a review, fix, re-review until 5/5 and zero comments | the official skill `greploop` (**spends 1 credit per round**: count them!) |
+| Read a PR's latest Greptile review status and score | `greptile-gate.py status PR` or MCP `list_code_reviews` / `get_code_review` (0 credits) |
+| Review a local branch with the CLI | `greptile review --agent` under `sudo-secretspec run` (Pro plan enabled; **costs 1 Base credit** when completed) |
+| Greptile MCP tools (reviews, KB, rules, analytics) | shared local proxy `http://127.0.0.1:18808/mcp` (18 tools, registered in `claude`, `codex`, `agy`, `cursor`) |
 
 The official skills come from [greptileai/skills](https://github.com/greptileai/skills) (MIT), installed unmodified with
 `npx skills add greptileai/skills -g` into `~/.agents/skills` (2026-11-01). Update them with `npx skills update`; never edit them
@@ -109,12 +118,11 @@ each unresolved Greptile finding blocks merge-ready until it is fixed or answere
 
 ## MCP
 
-The Greptile MCP server is `https://api.greptile.com/mcp` (streamable HTTP, 21 tools). Greptile's docs describe OAuth only
-(`claude mcp login greptile`), and say a static `Authorization` header can block that sign-in; but the API key also works
-as a bearer token (probed 2026-11-01 under `sudo-secretspec run`: `tools/call get_me` 200 with the key, 401 without). Its
-tool definitions are about 47.7 KB, roughly 12,000 tokens of context in every session that registers it. It is not
-registered on this machine: adding it to a client, or fronting it with a shared local proxy that injects the key, is a
-toolchain change: ask djbclark first (`~/AGENTS.md` item 5).
+The Greptile MCP server is `https://api.greptile.com/mcp` (streamable HTTP, 22 tools). On this machine it is fronted by the
+shared local allowlisting proxy `http://127.0.0.1:18808/mcp` (`com.djbclark.greptile-mcp`, `bin/greptile-mcp-proxy`), which
+injects `GREPTILE_API_KEY` from `sudo-secretspec` in memory and exposes **18 tools** (8 PR/review tools + 10 zero-credit Pro
+read tools for repositories, custom rules, Knowledge Base, and analytics; mutating rule writes are excluded). Registered via
+`bin/greptile-mcp-register` in `claude`, `codex`, `agy`, and `cursor` (2026-12-06).
 
 ## Docs
 

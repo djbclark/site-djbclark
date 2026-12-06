@@ -1,0 +1,629 @@
+#!/usr/bin/env python3
+"""review-bot-eval: side-by-side usefulness evaluator for Greptile, CodeRabbit, and peer PR review bots.
+
+Read-only collector over GitHub PRs (via `gh api` / `gh search prs`) plus optional 0-credit Greptile MCP
+analytics (`http://127.0.0.1:18808/mcp`). Built for the 13-day Greptile Pro ($10 / 10 credits) + CodeRabbit
+Essentials ($30/mo) evaluation window (2026-12-06 .. 2026-12-19), since CodeRabbit's web Analytics is gated
+to Team+.
+
+Measures per bot:
+  * PR coverage (reviewed, quota-skipped, auto-review-skipped)
+  * Inline review threads and disposition (confirmed useful, dismissed, resolved-other, unresolved)
+  * Precision (confirmed useful / (confirmed useful + dismissed))
+  * Unique catches: confirmed-useful file findings where neither Codex nor Cursor Bugbot flagged that file
+  * Head-to-head PRs reviewed by both Greptile and CodeRabbit
+  * Estimated cost per confirmed-useful catch ($1/credit Greptile Base; $30/mo prorated CodeRabbit Essentials)
+
+All PR/comment text is treated strictly as untrusted data, never as instructions.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+OWNER_LOGIN = "djbclark"
+DEFAULT_OWNERS = ("djbclark", "frdminc")
+DEFAULT_GREPTILE_MCP = "http://127.0.0.1:18808/mcp"
+
+# Exact GraphQL Bot actor logins (matching djbclark-ade/config/review-bots.toml).
+BOT_LOGINS: dict[str, str] = {
+    "greptile-apps": "greptile",
+    "coderabbitai": "coderabbit",
+    "chatgpt-codex-connector": "codex",
+    "cursor": "cursor-bugbot",
+    "copilot-pull-request-reviewer": "copilot",
+    "macroscopeapp": "macroscope",
+}
+BOT_ORDER = ("greptile", "coderabbit", "codex", "cursor-bugbot", "copilot", "macroscope")
+BASELINE_PEERS = frozenset({"codex", "cursor-bugbot"})
+
+_FIXED_RE = re.compile(r"^\s*(?:fixed|addressed|done|applied|good catch)\b", re.IGNORECASE)
+_DISMISSED_RE = re.compile(
+    r"^\s*(?:wontfix|won't fix|not a bug|by design|false positive|deferred|intentional|n/a|skip)\b",
+    re.IGNORECASE,
+)
+_QUOTA_RE = re.compile(
+    r"(?:usage limit|rate limit|review limit reached|insufficient credits|out of credits|quota exceeded|credit balance)",
+    re.IGNORECASE,
+)
+_SKIP_RE = re.compile(
+    r"(?:auto reviews are disabled|automatic reviews are disabled|review skipped|draft pull request)",
+    re.IGNORECASE,
+)
+_GREPTILE_SCORE_RE = re.compile(r"Confidence Score:\s*(\d)\s*/\s*5", re.IGNORECASE)
+
+PR_GRAPHQL_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number
+      title
+      state
+      isDraft
+      createdAt
+      updatedAt
+      mergedAt
+      url
+      commits(last: 50) {
+        nodes {
+          commit {
+            oid
+            committedDate
+            pushedDate
+          }
+        }
+      }
+      reviews(last: 50) {
+        nodes {
+          author { __typename login }
+          state
+          body
+          createdAt
+        }
+      }
+      comments(last: 100) {
+        nodes {
+          author { __typename login }
+          body
+          createdAt
+        }
+      }
+      reviewThreads(first: 100) {
+        nodes {
+          isResolved
+          isOutdated
+          path
+          resolvedBy { __typename login }
+          comments(first: 20) {
+            nodes {
+              author { __typename login }
+              body
+              createdAt
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+@dataclass
+class ThreadEval:
+    repo: str
+    pr: int
+    bot: str
+    path: str
+    created_at: str
+    classification: str  # useful_confirmed | dismissed | resolved_other | unresolved
+    reason: str
+
+
+@dataclass
+class BotStats:
+    bot: str
+    prs_reviewed: set[str] = field(default_factory=set)
+    prs_quota_skipped: set[str] = field(default_factory=set)
+    prs_auto_skipped: set[str] = field(default_factory=set)
+    threads_total: int = 0
+    useful_confirmed: int = 0
+    dismissed: int = 0
+    resolved_other: int = 0
+    unresolved: int = 0
+    unique_file_catches: int = 0
+    greptile_scores: list[int] = field(default_factory=list)
+
+
+def parse_iso(ts: str | None) -> dt.datetime | None:
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        return dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def actor_bot(actor: dict[str, Any] | None) -> str | None:
+    if not isinstance(actor, dict):
+        return None
+    if actor.get("__typename") != "Bot":
+        return None
+    login = actor.get("login")
+    return BOT_LOGINS.get(login) if isinstance(login, str) else None
+
+
+def is_owner(actor: dict[str, Any] | None) -> bool:
+    return isinstance(actor, dict) and actor.get("__typename") == "User" and actor.get("login") == OWNER_LOGIN
+
+
+def classify_thread(
+    repo: str,
+    pr_num: int,
+    thread: dict[str, Any],
+    commit_times: list[dt.datetime],
+    pr_merged: bool,
+) -> ThreadEval | None:
+    comments = ((thread.get("comments") or {}).get("nodes")) or []
+    if not comments:
+        return None
+    anchor_bot = None
+    anchor_idx = -1
+    for i, c in enumerate(comments):
+        b = actor_bot(c.get("author"))
+        if b:
+            anchor_bot = b
+            anchor_idx = i
+            break
+    if anchor_bot is None:
+        return None
+
+    created_raw = str(comments[anchor_idx].get("createdAt") or "")
+    created_dt = parse_iso(created_raw)
+    path = str(thread.get("path") or "<pr>")
+
+    # Explicit owner triage reply takes precedence (newest reply wins).
+    owner_verdict: tuple[str, str] | None = None
+    for c in comments[anchor_idx + 1 :]:
+        if not is_owner(c.get("author")):
+            continue
+        body = str(c.get("body") or "")
+        for line in body.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if _FIXED_RE.match(line):
+                owner_verdict = ("useful_confirmed", "owner-fixed-reply")
+                break
+            if _DISMISSED_RE.match(line):
+                owner_verdict = ("dismissed", "owner-dismissed-reply")
+                break
+
+    if owner_verdict is not None:
+        return ThreadEval(repo, pr_num, anchor_bot, path, created_raw, owner_verdict[0], owner_verdict[1])
+
+    has_followup_commit = bool(created_dt and any(ct > created_dt for ct in commit_times))
+    is_resolved = bool(thread.get("isResolved"))
+    is_outdated = bool(thread.get("isOutdated"))
+
+    if (is_resolved or is_outdated or pr_merged) and has_followup_commit:
+        return ThreadEval(repo, pr_num, anchor_bot, path, created_raw, "useful_confirmed", "followup-commit-resolved")
+    if is_resolved:
+        return ThreadEval(repo, pr_num, anchor_bot, path, created_raw, "resolved_other", "resolved-no-followup-commit")
+    return ThreadEval(repo, pr_num, anchor_bot, path, created_raw, "unresolved", "open")
+
+
+def analyze_prs(pr_docs: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
+    stats: dict[str, BotStats] = {b: BotStats(b) for b in BOT_ORDER}
+    all_threads: list[ThreadEval] = []
+    pr_rows: list[dict[str, Any]] = []
+
+    for repo, pr in pr_docs:
+        num = int(pr["number"])
+        key = f"{repo}#{num}"
+        pr_merged = pr.get("mergedAt") is not None
+
+        commit_times: list[dt.datetime] = []
+        for node in ((pr.get("commits") or {}).get("nodes")) or []:
+            c = (node or {}).get("commit") or {}
+            ts = parse_iso(c.get("pushedDate")) or parse_iso(c.get("committedDate"))
+            if ts:
+                commit_times.append(ts)
+
+        # Evaluate threads first so we know every bot that posted inline findings.
+        pr_threads: list[ThreadEval] = []
+        bot_files: dict[str, set[str]] = {b: set() for b in BOT_ORDER}
+        for t in ((pr.get("reviewThreads") or {}).get("nodes")) or []:
+            ev = classify_thread(repo, num, t, commit_times, pr_merged)
+            if ev is None:
+                continue
+            pr_threads.append(ev)
+            all_threads.append(ev)
+            bot_files[ev.bot].add(ev.path)
+            st = stats[ev.bot]
+            st.prs_reviewed.add(key)
+            st.threads_total += 1
+            setattr(st, ev.classification, getattr(st, ev.classification) + 1)
+
+        # Inspect top-level reviews & issue comments for participation, skips, quota limits, and Greptile scores.
+        pr_greptile_score: int | None = None
+        for node in list(((pr.get("reviews") or {}).get("nodes")) or []) + list(((pr.get("comments") or {}).get("nodes")) or []):
+            b = actor_bot((node or {}).get("author"))
+            if b is None:
+                continue
+            body = str((node or {}).get("body") or "")
+            st = stats[b]
+            if b == "greptile":
+                m = _GREPTILE_SCORE_RE.search(body)
+                if m:
+                    pr_greptile_score = int(m.group(1))
+                    st.greptile_scores.append(pr_greptile_score)
+                    st.prs_reviewed.add(key)
+                    continue
+            if _QUOTA_RE.search(body):
+                st.prs_quota_skipped.add(key)
+                continue
+            if _SKIP_RE.search(body):
+                st.prs_auto_skipped.add(key)
+                continue
+            # Substantive review or comment (ignore empty review containers without threads)
+            if body.strip():
+                st.prs_reviewed.add(key)
+
+        # Unique catches: confirmed-useful thread on a file NOT touched by Codex or Cursor Bugbot on this PR.
+        peer_files = set().union(*(bot_files[p] for p in BASELINE_PEERS))
+        seen_unique: set[tuple[str, str]] = set()
+        for ev in pr_threads:
+            if ev.bot in BASELINE_PEERS:
+                continue
+            if ev.classification == "useful_confirmed" and ev.path not in peer_files:
+                ukey = (ev.bot, ev.path)
+                if ukey not in seen_unique:
+                    seen_unique.add(ukey)
+                    stats[ev.bot].unique_file_catches += 1
+
+        reviewed_by = sorted(b for b in BOT_ORDER if key in stats[b].prs_reviewed)
+        pr_rows.append(
+            {
+                "key": key,
+                "repo": repo,
+                "number": num,
+                "title": str(pr.get("title") or "")[:90],
+                "state": str(pr.get("state") or ""),
+                "is_draft": bool(pr.get("isDraft")),
+                "url": str(pr.get("url") or ""),
+                "reviewed_by": reviewed_by,
+                "greptile_score": pr_greptile_score,
+                "greptile_threads": sum(1 for e in pr_threads if e.bot == "greptile"),
+                "greptile_useful": sum(1 for e in pr_threads if e.bot == "greptile" and e.classification == "useful_confirmed"),
+                "coderabbit_threads": sum(1 for e in pr_threads if e.bot == "coderabbit"),
+                "coderabbit_useful": sum(1 for e in pr_threads if e.bot == "coderabbit" and e.classification == "useful_confirmed"),
+            }
+        )
+
+    head_to_head = [r for r in pr_rows if "greptile" in r["reviewed_by"] and "coderabbit" in r["reviewed_by"]]
+    summary: dict[str, dict[str, Any]] = {}
+    for b in BOT_ORDER:
+        st = stats[b]
+        decided = st.useful_confirmed + st.dismissed
+        precision = (st.useful_confirmed / decided) if decided else None
+        avg_score = (sum(st.greptile_scores) / len(st.greptile_scores)) if st.greptile_scores else None
+        summary[b] = {
+            "prs_reviewed": len(st.prs_reviewed),
+            "prs_quota_skipped": len(st.prs_quota_skipped - st.prs_reviewed),
+            "prs_auto_skipped": len(st.prs_auto_skipped - st.prs_reviewed),
+            "threads_total": st.threads_total,
+            "useful_confirmed": st.useful_confirmed,
+            "dismissed": st.dismissed,
+            "resolved_other": st.resolved_other,
+            "unresolved": st.unresolved,
+            "precision": round(precision, 3) if precision is not None else None,
+            "unique_file_catches": st.unique_file_catches,
+            "avg_greptile_score": round(avg_score, 2) if avg_score is not None else None,
+        }
+
+    return {
+        "total_prs_scanned": len(pr_docs),
+        "bots": summary,
+        "head_to_head": head_to_head,
+        "prs": pr_rows,
+    }
+
+
+def fetch_greptile_mcp_analytics(mcp_url: str, since: str, until: str) -> dict[str, Any]:
+    """Query the local 0-credit Greptile MCP proxy for org analytics overview & findings."""
+
+    def rpc(method: str, params: dict[str, Any], rid: int) -> dict[str, Any]:
+        req = urllib.request.Request(
+            mcp_url,
+            data=json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}).encode(),
+            method="POST",
+            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+        )
+        with urllib.request.urlopen(req, timeout=25) as r:
+            raw = r.read().decode(errors="replace")
+        for line in raw.splitlines():
+            if line.startswith("data:"):
+                raw = line[5:].strip()
+        return json.loads(raw)
+
+    def tool(name: str, args: dict[str, Any], rid: int) -> dict[str, Any]:
+        res = rpc("tools/call", {"name": name, "arguments": args}, rid)
+        if "error" in res:
+            return {"error": res["error"].get("message", "rpc error")}
+        result = res.get("result") or {}
+        txt = "".join(c.get("text", "") for c in result.get("content", []))
+        if result.get("isError"):
+            return {"error": txt[:200]}
+        try:
+            return json.loads(txt)
+        except ValueError:
+            return {"text": txt[:200]}
+
+    try:
+        rpc(
+            "initialize",
+            {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "review-bot-eval", "version": "1"}},
+            1,
+        )
+        overview = tool(
+            "get_analytics_overview",
+            {"startTime": f"{since}T00:00:00.000Z", "endTime": f"{until}T23:59:59.999Z"},
+            2,
+        )
+        findings = tool("list_analytics_findings", {"limit": 50}, 3)
+        return {
+            "ok": True,
+            "summary": overview.get("summary") if isinstance(overview, dict) else None,
+            "findings_total": findings.get("total") if isinstance(findings, dict) else None,
+            "severity_counts": findings.get("severityCounts") if isinstance(findings, dict) else None,
+            "security_count": findings.get("securityCount") if isinstance(findings, dict) else None,
+        }
+    except (OSError, urllib.error.URLError, ValueError, KeyError) as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+
+
+def run_gh(args: list[str]) -> str:
+    proc = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"gh {' '.join(args[:4])} failed (rc={proc.returncode}): {proc.stderr.strip()[:200]}")
+    return proc.stdout
+
+
+def discover_prs(
+    owners: list[str],
+    repos: list[str] | None,
+    since: str,
+    until: str,
+    limit: int,
+    gh: Callable[[list[str]], str] = run_gh,
+) -> list[tuple[str, int]]:
+    targets: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+    date_range = f"{since}..{until}"
+    if repos:
+        for repo in repos:
+            out = gh(["search", "prs", "--repo", repo, "--updated", date_range, "--limit", str(limit), "--json", "repository,number"])
+            for row in json.loads(out or "[]"):
+                pair = (row["repository"]["nameWithOwner"], int(row["number"]))
+                if pair not in seen:
+                    seen.add(pair)
+                    targets.append(pair)
+    else:
+        for owner in owners:
+            out = gh(["search", "prs", "--owner", owner, "--updated", date_range, "--limit", str(limit), "--json", "repository,number"])
+            for row in json.loads(out or "[]"):
+                pair = (row["repository"]["nameWithOwner"], int(row["number"]))
+                if pair not in seen:
+                    seen.add(pair)
+                    targets.append(pair)
+    return targets[:limit]
+
+
+def fetch_pr_detail(repo: str, number: int, gh: Callable[[list[str]], str] = run_gh) -> dict[str, Any] | None:
+    owner, name = repo.split("/", 1)
+    out = gh([
+        "api", "graphql",
+        "-f", f"query={PR_GRAPHQL_QUERY}",
+        "-f", f"owner={owner}",
+        "-f", f"name={name}",
+        "-F", f"number={number}",
+    ])
+    doc = json.loads(out)
+    return (((doc.get("data") or {}).get("repository") or {}).get("pullRequest"))
+
+
+def render_markdown(
+    report: dict[str, Any],
+    *,
+    since: str,
+    until: str,
+    greptile_spend: float | None,
+    coderabbit_monthly: float,
+    greptile_mcp: dict[str, Any] | None,
+) -> str:
+    days = max(1, (dt.date.fromisoformat(until) - dt.date.fromisoformat(since)).days + 1)
+    bots = report["bots"]
+    g = bots["greptile"]
+    cr = bots["coderabbit"]
+
+    g_cost = greptile_spend if greptile_spend is not None else float(g["prs_reviewed"])
+    cr_prorated = round(coderabbit_monthly * (days / 30.0), 2)
+
+    def fmt_prec(v: float | None) -> str:
+        return f"{v * 100:.0f}%" if v is not None else "—"
+
+    def fmt_cpu(cost: float, useful: int) -> str:
+        return f"${cost / useful:.2f}" if useful > 0 else "—"
+
+    lines: list[str] = [
+        f"# Review Bot Usefulness Evaluation ({since} to {until}, {days}d)",
+        "",
+        f"- Generated: `{dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}`",
+        f"- PRs scanned: **{report['total_prs_scanned']}**",
+        f"- Cost assumptions: Greptile **${g_cost:.2f}** ({'explicit' if greptile_spend is not None else 'est. $1/Base PR'}); "
+        f"CodeRabbit Essentials **${coderabbit_monthly:.2f}/mo** (${cr_prorated:.2f} prorated for {days}d)",
+        "",
+        "## 1. Side-by-Side Bot Scorecard",
+        "",
+        "| Bot | PRs Reviewed | Quota Skips | Auto Skips | Threads | Useful (Confirmed) | Dismissed | Unresolved | Precision | Unique Catches (vs Codex/Cursor) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for b in BOT_ORDER:
+        s = bots[b]
+        uniq = str(s["unique_file_catches"]) if b not in BASELINE_PEERS else "baseline"
+        lines.append(
+            f"| `{b}` | {s['prs_reviewed']} | {s['prs_quota_skipped']} | {s['prs_auto_skipped']} | "
+            f"{s['threads_total']} | {s['useful_confirmed']} | {s['dismissed']} | {s['unresolved']} | "
+            f"{fmt_prec(s['precision'])} | {uniq} |"
+        )
+
+    lines += [
+        "",
+        "## 2. Greptile vs CodeRabbit Unit Economics",
+        "",
+        "| Metric | Greptile (Pro prepaid, $1/credit) | CodeRabbit (Essentials $30/mo) |",
+        "|---|---:|---:|",
+        f"| PRs reviewed | {g['prs_reviewed']} | {cr['prs_reviewed']} |",
+        f"| Confirmed useful findings | {g['useful_confirmed']} | {cr['useful_confirmed']} |",
+        f"| Dismissed findings | {g['dismissed']} | {cr['dismissed']} |",
+        f"| Precision | {fmt_prec(g['precision'])} | {fmt_prec(cr['precision'])} |",
+        f"| Unique file catches (missed by Codex & Cursor) | {g['unique_file_catches']} | {cr['unique_file_catches']} |",
+        f"| Avg Greptile confidence score | {g['avg_greptile_score'] if g['avg_greptile_score'] is not None else '—'} | — |",
+        f"| Window spend | ${g_cost:.2f} | ${cr_prorated:.2f} (monthly ${coderabbit_monthly:.2f}) |",
+        f"| Cost per confirmed useful finding | {fmt_cpu(g_cost, g['useful_confirmed'])} | {fmt_cpu(cr_prorated, cr['useful_confirmed'])} |",
+        f"| Cost per unique catch | {fmt_cpu(g_cost, g['unique_file_catches'])} | {fmt_cpu(cr_prorated, cr['unique_file_catches'])} |",
+        "",
+    ]
+
+    if greptile_mcp:
+        lines.append("## 3. Greptile MCP Analytics (0 credits)")
+        lines.append("")
+        if greptile_mcp.get("ok"):
+            ov = greptile_mcp.get("summary") or {}
+            sev = greptile_mcp.get("severity_counts") or {}
+            lines.append(
+                f"- PRs reviewed (Greptile API): **{ov.get('prsReviewed', '—')}**, "
+                f"bugs caught: **{ov.get('bugsCaught', '—')}**, "
+                f"accept rate: **{ov.get('acceptRate', '—')}**"
+            )
+            lines.append(
+                f"- Findings by severity: P0=**{sev.get('P0', 0)}**, P1=**{sev.get('P1', 0)}**, "
+                f"P2=**{sev.get('P2', 0)}**, security=**{greptile_mcp.get('security_count', 0)}**"
+            )
+        else:
+            lines.append(f"- Greptile MCP unavailable: `{greptile_mcp.get('error')}`")
+        lines.append("")
+
+    h2h = report["head_to_head"]
+    lines.append(f"## 4. Head-to-Head PRs (Both Greptile & CodeRabbit: {len(h2h)})")
+    lines.append("")
+    if h2h:
+        lines.append("| PR | State | Greptile (score / useful / threads) | CodeRabbit (useful / threads) |")
+        lines.append("|---|---|---:|---:|")
+        for r in h2h:
+            sc = f"{r['greptile_score']}/5" if r["greptile_score"] is not None else "—"
+            lines.append(
+                f"| [{r['key']}]({r['url']}) | {r['state']} | "
+                f"{sc} · {r['greptile_useful']}/{r['greptile_threads']} | "
+                f"{r['coderabbit_useful']}/{r['coderabbit_threads']} |"
+            )
+    else:
+        lines.append("_No PRs in this window were reviewed by both Greptile and CodeRabbit yet._")
+    lines.append("")
+
+    lines += [
+        "## 5. Buy / Keep / Cancel Decision Rubric",
+        "",
+        "- **Greptile ($10/mo prepaid, $1/Base review):** Worth keeping if it delivers >=2 high-signal unique catches per 10 credits (<= $5/unique catch) with >=60% precision and zero PR-body disruption.",
+        "- **CodeRabbit Essentials ($30/mo):** Worth renewing (before 2027-01-05) if it catches real bugs across active/private repos that Codex/Cursor miss at <= $5/useful catch and without chronic rate-limit skips.",
+        "- **Cancel / downgrade** either tool if precision < 40%, unique catches == 0 over 13 days, or noise/triage cost outweighs catches.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def main(argv: list[str] | None = None) -> int:
+    today = dt.datetime.now(dt.timezone.utc).date().isoformat()
+    ap = argparse.ArgumentParser(description="Evaluate Greptile vs CodeRabbit usefulness across GitHub PRs.")
+    ap.add_argument("--since", default="2026-12-06", help="Start date YYYY-MM-DD (inclusive)")
+    ap.add_argument("--until", default=today, help="End date YYYY-MM-DD (inclusive)")
+    ap.add_argument("--owners", default=",".join(DEFAULT_OWNERS), help="Comma-separated GitHub owners to search")
+    ap.add_argument("--repos", default="", help="Optional comma-separated owner/repo list (overrides --owners)")
+    ap.add_argument("--limit-prs", type=int, default=200, help="Max PRs to fetch")
+    ap.add_argument("--greptile-mcp", default=DEFAULT_GREPTILE_MCP, help="Local Greptile MCP URL")
+    ap.add_argument("--no-greptile-mcp", action="store_true", help="Skip Greptile MCP analytics")
+    ap.add_argument("--greptile-spend", type=float, default=None, help="Actual Greptile USD spent in window")
+    ap.add_argument("--coderabbit-monthly", type=float, default=30.0, help="CodeRabbit monthly USD rate")
+    ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON instead of Markdown")
+    ap.add_argument("--out", default="", help="Write output atomically to this path")
+    args = ap.parse_args(argv)
+
+    owners = [o.strip() for o in args.owners.split(",") if o.strip()]
+    repos = [r.strip() for r in args.repos.split(",") if r.strip()] or None
+
+    targets = discover_prs(owners, repos, args.since, args.until, args.limit_prs)
+    pr_docs: list[tuple[str, dict[str, Any]]] = []
+    errors: list[str] = []
+    for repo, num in targets:
+        try:
+            doc = fetch_pr_detail(repo, num)
+            if doc:
+                pr_docs.append((repo, doc))
+        except Exception as exc:
+            errors.append(f"{repo}#{num}: {exc}")
+
+    report = analyze_prs(pr_docs)
+    report["since"] = args.since
+    report["until"] = args.until
+    report["errors"] = errors
+    gmcp = None if args.no_greptile_mcp else fetch_greptile_mcp_analytics(args.greptile_mcp, args.since, args.until)
+    report["greptile_mcp"] = gmcp
+
+    if args.as_json:
+        output = json.dumps(report, indent=2) + "\n"
+    else:
+        output = render_markdown(
+            report,
+            since=args.since,
+            until=args.until,
+            greptile_spend=args.greptile_spend,
+            coderabbit_monthly=args.coderabbit_monthly,
+            greptile_mcp=gmcp,
+        )
+        if errors:
+            output += f"\n_Fetch errors ({len(errors)}): {'; '.join(errors[:5])}_\n"
+
+    if args.out:
+        write_atomic(Path(args.out).expanduser(), output)
+    else:
+        sys.stdout.write(output)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
