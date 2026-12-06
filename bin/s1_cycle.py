@@ -21,6 +21,11 @@ whole deadline; the next cycle continues. Each step appends one line with its
 counts (the numbers in its closing JSON) to `cycle.log` in the data directory,
 which is capped at 1 MiB with one rotated generation (`cycle.log.1`).
 
+``STEP_MIN_INTERVAL_S`` throttles heavy steps (today ``agy-scan``, hourly): such a
+step is skipped, logged ``reason=min-interval``, until its marker file
+``<step>.last-ok`` in the data directory is older than the interval. Only an
+``ok`` run touches the marker, so a failed step retries on the next cycle.
+
 Lock protocol (everything that writes the store honours it):
 
     ingest.lock       A flock(2) on this file is held for the whole cycle; the
@@ -76,6 +81,11 @@ EXIT_DEADLINE = 124
 # catch-up spreads across the 15-minute calendar slots). Remaining pending
 # events wait for the next cycle; build() is resumable.
 INDEX_LIMIT = 4000
+# Steps that need not run every cycle: seconds that must pass since the step's
+# last successful run (marker file `<name>.last-ok` in the data dir). 3000 s
+# sits under the hourly spacing of a 15-minute cycle, so the step runs once an
+# hour at the same clock slot. agy-scan walks ~9 GB of stores and ~100k files.
+STEP_MIN_INTERVAL_S = {"agy-scan": 3000}
 
 # Default quiet hours during which heavy indexing is paused: 7am to 11pm local time.
 # Ingest adapters still run every 15 min to keep the store fresh.
@@ -363,7 +373,23 @@ class Cycle:
                         f" ({self.quiet_hours_start:02d}:00-{self.quiet_hours_end:02d}:00)"
                     )
                     continue
+                min_gap = STEP_MIN_INTERVAL_S.get(name)
+                marker = self.data_dir / f"{name}.last-ok"
+                if min_gap is not None:
+                    try:
+                        age = time.time() - marker.stat().st_mtime
+                    except OSError:
+                        age = None
+                    if age is not None and 0 <= age < min_gap:
+                        statuses[name] = "skipped"
+                        self.log.line(
+                            f"step={name} status=skipped reason=min-interval"
+                            f" (last ok {age:.0f}s ago, every {min_gap}s)"
+                        )
+                        continue
                 statuses[name] = self.run_step(name, script, argv, Path(tmp))
+                if min_gap is not None and statuses[name] == "ok":
+                    marker.touch()
         failed = [n for n, s in statuses.items() if s in ("failed", "deadline")]
         secs = f"{time.monotonic() - started:.1f}"
         if "deadline" in statuses.values():
