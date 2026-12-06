@@ -142,17 +142,18 @@ pkgs.testers.runNixOSTest {
         )
 
     with subtest("allowed_connection_types separation: BRIDGE STANDARD-only, CLOUD WEBSOCKET-only"):
+        # Use `nats pub` (which exits non-zero on Authorization Violation, unlike `nats rtt` which exits 0).
         # BRIDGE succeeds on Tailscale standard NATS (4223), fails on WSS (443).
-        machine.succeed("nats --server=nats://100.64.0.1:4223 --creds=/tmp/bridge.creds rtt")
+        machine.succeed("nats --server=nats://100.64.0.1:4223 --creds=/tmp/bridge.creds pub test.bridge ok")
         machine.fail(
             "nats --server=wss://192.0.2.10:443 --tlsca=/etc/ade-nats-cloud-test/fullchain.pem "
-            "--creds=/tmp/bridge.creds rtt"
+            "--creds=/tmp/bridge.creds pub test.bridge blocked"
         )
         # CLOUD fails on Tailscale standard NATS (4223), succeeds on WSS (443).
-        machine.fail("nats --server=nats://100.64.0.1:4223 --creds=/tmp/cloud.creds rtt")
+        machine.fail("nats --server=nats://100.64.0.1:4223 --creds=/tmp/cloud.creds pub test.cloud blocked")
         machine.succeed(
             "nats --server=wss://192.0.2.10:443 --tlsca=/etc/ade-nats-cloud-test/fullchain.pem "
-            "--creds=/tmp/cloud.creds rtt"
+            "--creds=/tmp/cloud.creds pub test.cloud ok"
         )
 
     with subtest("zero private seeds in runtime config directory"):

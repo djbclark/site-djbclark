@@ -350,9 +350,10 @@ in
     environment.etc = lib.mkIf config.services.fail2ban.enable {
       "fail2ban/filter.d/ade-nats-cloud.conf".text = ''
         [Definition]
-        failregex = ^.* <HOST>:[0-9]+ - .*Authentication Violation.*$
+        failregex = ^.* <HOST>:[0-9]+ - .*authentication error.*$
+                    ^.* <HOST>:[0-9]+ - .*Authentication Violation.*$
                     ^.* <HOST>:[0-9]+ - .*Authorization Violation.*$
-                    ^.* <HOST>:[0-9]+ - .*TLS handshake error.*$
+                    ^.*TLS handshake error from <HOST>:[0-9]+.*$
                     ^.* <HOST>:[0-9]+ - .*websocket.*Error.*$
         ignoreregex =
       '';
