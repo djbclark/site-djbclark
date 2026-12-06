@@ -80,8 +80,10 @@ pkgs.testers.runNixOSTest {
           nsc --data-dir "$NSC_HOME/store" add account --name CLOUD
           nsc --data-dir "$NSC_HOME/store" edit account --name CLOUD --js-mem-storage 64M --js-disk-storage 256M --js-streams 4 --js-consumer 32
           nsc --data-dir "$NSC_HOME/store" add account --name BRIDGE
-          nsc --data-dir "$NSC_HOME/store" add user --account CLOUD --name sess_test_0001 --conn-type WEBSOCKET
-          nsc --data-dir "$NSC_HOME/store" add user --account BRIDGE --name mac_intake --conn-type STANDARD
+          nsc --data-dir "$NSC_HOME/store" add user --account CLOUD --name sess_test_0001
+          nsc --data-dir "$NSC_HOME/store" edit user --account CLOUD --name sess_test_0001 --conn-type WEBSOCKET
+          nsc --data-dir "$NSC_HOME/store" add user --account BRIDGE --name mac_intake
+          nsc --data-dir "$NSC_HOME/store" edit user --account BRIDGE --name mac_intake --conn-type STANDARD
 
           OP_PUB=$(nsc --data-dir "$NSC_HOME/store" describe operator --json | jq -r '.sub')
           SYS_PUB=$(nsc --data-dir "$NSC_HOME/store" describe account --name SYS --json | jq -r '.sub')

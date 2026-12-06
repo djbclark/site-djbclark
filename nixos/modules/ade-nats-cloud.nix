@@ -219,7 +219,7 @@ in
 
     maxFileStore = lib.mkOption {
       type = lib.types.ints.positive;
-      default = 1073741824; # 1 GiB
+      default = 536870912; # 512 MiB (matches docs/s9-cloud-paseo.md §B.2)
     };
 
     maxConnections = lib.mkOption {
@@ -394,7 +394,8 @@ in
         ReadWritePaths = [ cfg.dataDir ];
         Restart = "on-failure";
         RestartSec = "5s";
-        MemoryMax = "512M";
+        Environment = [ "GOMEMLIMIT=96MiB" ];
+        MemoryMax = "256M";
       };
     };
   };
