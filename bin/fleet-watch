@@ -1756,6 +1756,23 @@ def _make_operation_budget(daemon_error_cls):
     return {"start": start, "finish": finish, "remaining": remaining, "clamp_deadline": clamp_deadline}
 
 
+def _set_sock_timeout(sock, seconds):
+    """settimeout() on the raw socket, tolerating a socket http.client already closed.
+
+    On Python >= 3.11 `HTTPResponse.read1()` really closes the socket once the body is complete (the
+    connection had already been `close()`d because the reply said `Connection: close`), so the next
+    read-loop pass hit `OSError: [Errno 9] Bad file descriptor` and every unix-socket daemon call
+    reported "daemon unreachable: OSError". Apple's /usr/bin/python3 (3.9) never did this.
+    """
+    if sock is None:
+        return
+    try:
+        sock.settimeout(seconds)
+    except OSError:
+        if sock.fileno() != -1:
+            raise
+
+
 def _make_budgeted_opener(pc, budget):
     """Loopback HTTP/Unix POST opener enforcing one hard monotonic deadline across connect, status/headers, and body reads."""
     max_http_bytes = getattr(pc, "MAX_HTTP_BYTES", 8_000_000)
@@ -1802,12 +1819,10 @@ def _make_budgeted_opener(pc, budget):
             timer = threading.Timer(rem, _abort_sock)
             timer.daemon = True
             timer.start()
-            if raw_sock is not None:
-                raw_sock.settimeout(rem)
+            _set_sock_timeout(raw_sock, rem)
             conn.request("POST", req_path, body=body, headers=headers)
             rem = budget["remaining"]()
-            if raw_sock is not None:
-                raw_sock.settimeout(rem)
+            _set_sock_timeout(raw_sock, rem)
             resp = conn.getresponse()
             if timed_out[0]:
                 raise pc.DaemonError("operation deadline exceeded")
@@ -1820,8 +1835,7 @@ def _make_budgeted_opener(pc, budget):
                 if timed_out[0]:
                     raise pc.DaemonError("operation deadline exceeded")
                 rem = budget["remaining"]()
-                if raw_sock is not None:
-                    raw_sock.settimeout(rem)
+                _set_sock_timeout(raw_sock, rem)
                 to_read = max_bytes + 1 - total
                 if to_read <= 0:
                     break

@@ -614,17 +614,44 @@ class ConfigTests(unittest.TestCase):
         """Substitute the Jinja variables crudely and parse every template."""
         tdir = REPO / "roles" / "watchdogd" / "templates"
         for path in sorted((tdir / "watchdogd.d").glob("*.toml.j2")):
-            text = re.sub(
-                r"\{\{\s*(\w+)[^}]*\}\}",
-                lambda m: "4000" if m.group(1).endswith("_port") else "/tmp/x",
-                path.read_text(),
-            )
-            name = path.name.removesuffix(".toml.j2")
-            with self.subTest(name):
-                cfg = wd.parse_service(tomllib.loads(text), name)
-                self.assertEqual(cfg.name, name)
-                if cfg.probe.body:
-                    json.loads(cfg.probe.body)
+            # Templates may hold {% if %}/{% else %}/{% endif %} blocks (funnel.toml.j2 renders a heal
+            # only on the Hermes host); parse every branch, not the tags themselves.
+            for branch_taken in self._jinja_if_branches(path.read_text()):
+                text = re.sub(
+                    r"\{\{\s*(\w+)[^}]*\}\}",
+                    lambda m: "4000" if m.group(1).endswith("_port") else "/tmp/x",
+                    branch_taken,
+                )
+                name = path.name.removesuffix(".toml.j2")
+                with self.subTest(name):
+                    cfg = wd.parse_service(tomllib.loads(text), name)
+                    self.assertEqual(cfg.name, name)
+                    if cfg.probe.body:
+                        json.loads(cfg.probe.body)
+
+    @staticmethod
+    def _jinja_if_branches(text: str) -> list[str]:
+        """Render a template's single-level {% if %}...{% else %}...{% endif %} blocks, once per branch."""
+        if "{%" not in text:
+            return [text]
+        renders = []
+        for take_if in (True, False):
+            out, active, in_block = [], True, False
+            for line in text.splitlines(keepends=True):
+                tag = re.match(r"\s*\{%-?\s*(if|else|endif)\b", line)
+                if tag is None:
+                    if active:
+                        out.append(line)
+                    continue
+                if tag.group(1) == "if":
+                    in_block, active = True, take_if
+                elif tag.group(1) == "else":
+                    active = not take_if
+                else:
+                    in_block, active = False, True
+            assert not in_block, "unterminated {% if %} in a watchdogd template"
+            renders.append("".join(out))
+        return renders
 
     def test_basic_memory_entry_keeps_the_old_watchdog_semantics(self) -> None:
         text = (
