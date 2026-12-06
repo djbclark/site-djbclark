@@ -650,6 +650,7 @@ def _sensitive_name(path: Path) -> bool:
     return any(_sensitive_part(part) for part in path.parts)
 
 
+MAX_BRAIN_DEPTH = 64  # deeper trees are not walked and mark the walk incomplete
 _DIR_FLAGS = (
     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 )
@@ -680,6 +681,9 @@ def _brain_walk(
 
     def visit(fd: int, parts: tuple[str, ...]) -> None:
         nonlocal complete
+        if len(parts) >= MAX_BRAIN_DEPTH:
+            complete = False
+            return
         try:
             with os.scandir(fd) as entries:
                 listing = list(entries)

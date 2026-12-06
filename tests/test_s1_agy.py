@@ -299,8 +299,10 @@ class TestAgyEncodingAndIngest(AgyTestCase):
         self._age_dormant_session()
         real_scandir = os.scandir
 
-        def failing(fd):
-            raise PermissionError("synthetic")
+        def failing(path):
+            if isinstance(path, int):
+                raise PermissionError("synthetic")
+            return real_scandir(path)
 
         with mock.patch.object(adapter.os, "scandir", side_effect=failing):
             self.assertEqual(self.scan()["brain_files"], 0)
@@ -342,6 +344,17 @@ class TestAgyEncodingAndIngest(AgyTestCase):
             result = self.scan()
         self.assertEqual(result["brain_files"], 0)
         self.assertGreaterEqual(result["gaps"], 1)
+
+    def test_too_deep_tree_is_incomplete_not_a_crash(self) -> None:
+        brain = self.session.brain_root
+        deep = brain
+        for index in range(adapter.MAX_BRAIN_DEPTH + 2):
+            deep = deep / f"d{index}"
+        deep.mkdir(parents=True)
+        (brain / "notes.md").write_bytes(b"x")
+        entries, complete = adapter._brain_walk(self.session)
+        self.assertFalse(complete)
+        self.assertEqual([parts for _, parts, _ in entries], [("notes.md",)])
 
     def test_entry_type_failure_marks_walk_incomplete(self) -> None:
         brain = self.session.brain_root
