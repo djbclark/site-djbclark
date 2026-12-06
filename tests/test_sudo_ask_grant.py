@@ -19,6 +19,7 @@ import pathlib
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -39,6 +40,12 @@ REAL_UNIFIED_LOG = mod.unified_log
 REAL_AUDIT_ROOTS = mod.AUDIT_ROOTS
 REAL_AUDIT_HOME_SUBDIRS = mod.AUDIT_HOME_SUBDIRS
 REAL_AUDIT_VOLUMES = mod.AUDIT_VOLUMES
+
+
+macos_only = unittest.skipUnless(
+    sys.platform == "darwin",
+    "macOS-only: needs defaults, diskutil, dscl, launchctl, libSystem or the macOS sudo listing",
+)
 
 
 class GrantBase(unittest.TestCase):
@@ -203,6 +210,7 @@ class PolicyTests(GrantBase):
             with self.subTest(argv=argv):
                 self.assertDenied(argv)
 
+    @macos_only
     def test_diskutil(self) -> None:
         for v in ("eraseDisk", "eraseVolume", "erase", "eraseDisk", "secureErase", "zeroDisk",
                   "partitionDisk", "reformat"):
@@ -241,6 +249,7 @@ class PolicyTests(GrantBase):
             with self.subTest(path=p):
                 self.assertDenied(["touch", p])
 
+    @macos_only
     def test_ancestors_of_protected_paths(self) -> None:
         for p in ("/etc", "/usr/local", "/var/db", "/"):
             with self.subTest(path=p):
@@ -264,6 +273,7 @@ class PolicyTests(GrantBase):
         os.symlink("/etc/sudoers.d", link2)
         self.assertDenied(["touch", str(link2 / "x")])
 
+    @macos_only
     def test_user_and_keychain_changes(self) -> None:
         self.assertDenied(["dscl", ".", "-create", "/Users/x"])
         self.assertDenied(["dscl", ".", "-append", "/Groups/admin", "GroupMembership", "x"])
@@ -318,6 +328,7 @@ class PolicyTests(GrantBase):
             with self.subTest(argv=argv):
                 self.assertDenied(argv)
 
+    @macos_only
     def test_ordinary_commands_run(self) -> None:
         f = self.work / "a"
         f.write_text("x")
@@ -435,11 +446,13 @@ class PolicyTests(GrantBase):
         with mock.patch.object(mod.os, "lstat", lstat(1)):
             self.assertAllowed(["touch", "anything"])
 
+    @macos_only
     def test_every_dseditgroup_operation_is_checked(self) -> None:
         self.assertDenied(["dseditgroup", "-o", "read", "-o", "edit", "-a", "x", "-t", "user", "admin"])
         self.assertDenied(["dseditgroup", "-o", "edit", "-o", "read", "-a", "x", "admin"])
         self.assertAllowed(["dseditgroup", "-o", "checkmember", "-m", "x", "admin"])
 
+    @macos_only
     def test_persistence_paths_are_protected(self) -> None:
         for p in ("/Library/LaunchDaemons/x.plist", "/Library/LaunchAgents/x.plist", "/Library/StartupItems/x",
                   "/etc/periodic/daily/999.x", "/etc/paths", "/etc/paths.d/x", "/etc/zshenv", "/etc/zprofile",
@@ -452,6 +465,7 @@ class PolicyTests(GrantBase):
         self.assertAllowed(["ls", "/etc/paths.d"])
         self.assertAllowed(["touch", str(self.work / "pathsfoo")])
 
+    @macos_only
     def test_launchctl_and_crontab_that_run_things(self) -> None:
         for argv in (["launchctl", "bootstrap", "system", "/x.plist"], ["launchctl", "load", "-w", "/x.plist"],
                      ["launchctl", "enable", "system/x"], ["launchctl", "submit", "-l", "x", "--", "/bin/sh"],
@@ -481,6 +495,7 @@ class PolicyTests(GrantBase):
             with self.subTest(argv=argv):
                 self.assertAllowed(argv)
 
+    @macos_only
     def test_copying_a_setuid_file_is_refused(self) -> None:
         f = self.work / "suid"
         f.write_text("x")
@@ -505,6 +520,7 @@ class PolicyTests(GrantBase):
                     self.assertDenied(prog + [p])
         self.assertAllowed(["ls", "/usr/local/bin"])
 
+    @macos_only
     def test_defaults_write_to_the_login_window_is_refused(self) -> None:
         for argv in (["defaults", "write", "/Library/Preferences/com.apple.loginwindow", "LoginHook", "/x"],
                      ["defaults", "write", "com.apple.loginwindow", "LogoutHook", "/x"],
@@ -921,6 +937,7 @@ class ModeTests(GrantBase):
         p = pathlib.Path(mod.LOG_FILE)
         return p.read_text() if p.exists() else ""
 
+    @macos_only
     def test_exec_with_open_window_runs_the_resolved_program(self) -> None:
         self.put()
         rc, calls = self.run_main("exec", "--", "echo", "hi")
@@ -931,6 +948,7 @@ class ModeTests(GrantBase):
         self.assertEqual(env["PWD"], str(self.work))
         self.assertIn("GRANTED-EXEC", self.log_text())
 
+    @macos_only
     def test_exec_environment_is_clean(self) -> None:
         self.put()
         _, calls = self.run_main("exec", "--", "echo", env={"BASH_ENV": "/x", "DYLD_INSERT_LIBRARIES": "/x",
@@ -1029,6 +1047,7 @@ class ModeTests(GrantBase):
         self.assertEqual(rc, 0)
         self.assertFalse(mod.read_grant(int(time.time()))[0])
 
+    @macos_only
     def test_exec_refuses_a_program_that_changes_between_check_and_run(self) -> None:   # LOW-6
         self.put()
         real_resolve = mod.resolve
@@ -1091,12 +1110,14 @@ class ModeTests(GrantBase):
         self.assertEqual(len(calls), 1, rc)
         self.assertEqual(calls[0][1][1:], [os.path.realpath(real)])
 
+    @macos_only
     def test_exec_sets_the_grant_time_for_the_changed_since_check(self) -> None:   # MED-2 B1
         self.put(granted_ago=5)
         rc, calls = self.run_main("exec", "--", "echo", "hi")
         self.assertEqual(len(calls), 1, rc)
         self.assertEqual(mod.GRANTED_EPOCH, self.now - 5)
 
+    @macos_only
     def test_refused_calls_log_little_and_good_records_are_mirrored(self) -> None:   # LOW-2
         seen = []
         with mock.patch.object(mod, "unified_log", seen.append):
@@ -1190,6 +1211,7 @@ class ModeTests(GrantBase):
         self.assertIn("expires_epoch=", buf.getvalue())
         self.assertRegex(buf.getvalue(), r"expires_utc=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 
+    @macos_only
     def test_status_check(self) -> None:
         self.assertEqual(self.run_main("status", "--check", "--", "echo")[0], 1)
         self.put()
@@ -1788,6 +1810,7 @@ class ProcInfoTests(unittest.TestCase):
         time.sleep(0.3)
         return p
 
+    @macos_only
     def test_a_pid_that_changes_between_the_reads_is_refused(self) -> None:   # round 2 MED-1: pid reuse
         p = self.spawn("/bin/sleep", "30")
         real = mod._bsdinfo
@@ -1802,6 +1825,7 @@ class ProcInfoTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertIsNotNone(mod.proc_info(p.pid))
 
+    @macos_only
     def test_argv_words_are_exact(self) -> None:
         p = self.spawn("/bin/sh", "-c", "sleep 30; :", "arg0", "x -k", "-p", "")
         pi = mod.proc_info(p.pid)
@@ -1810,6 +1834,7 @@ class ProcInfoTests(unittest.TestCase):
         self.assertIn(pi.exec_path, ("/bin/sh", "/bin/bash", "/bin/dash"))   # sh is bash on this Mac
         self.assertEqual((pi.ppid, pi.ruid), (os.getpid(), os.getuid()))
 
+    @macos_only
     def test_the_kernel_fields_are_real(self) -> None:
         p = self.spawn("/bin/sleep", "30")
         pi = mod.proc_info(p.pid)
@@ -1817,6 +1842,7 @@ class ProcInfoTests(unittest.TestCase):
         self.assertEqual(pi.comm, "sleep")
         self.assertEqual((pi.euid, pi.svuid, pi.ruid), (os.getuid(), os.getuid(), os.getuid()))
 
+    @macos_only
     def test_a_real_process_with_forged_argv_is_not_sudo(self) -> None:   # round 3 MED-1: the adversary's forgery
         p = self.spawn("/bin/bash", "-c", "exec -a /usr/bin/sudo /bin/sleep 30")
         pi = mod.proc_info(p.pid)
@@ -1848,6 +1874,7 @@ class ProcInfoTests(unittest.TestCase):
                 return 0
         self.assertIsNone(mod._bsdinfo(Short(), 5))
 
+    @macos_only
     def test_an_unreadable_kernel_path_makes_the_process_unreadable(self) -> None:   # round 4: fail closed
         p = self.spawn("/bin/sleep", "30")
         self.assertIsNotNone(mod.proc_info(p.pid))
@@ -1858,12 +1885,14 @@ class ProcInfoTests(unittest.TestCase):
         st = os.stat("/usr/bin/sudo")
         self.assertTrue(st.st_mode & 0o4000 and st.st_uid == 0, "sudo must be setuid root for the euid/svuid rule")
 
+    @macos_only
     def test_a_gone_process_is_none(self) -> None:
         p = self.spawn("/bin/sleep", "30")
         p.kill()
         p.wait()
         self.assertIsNone(mod.proc_info(p.pid))
 
+    @macos_only
     def test_own_parent_chain_is_readable(self) -> None:
         pi = mod.proc_info(os.getpid())
         self.assertIsNotNone(pi)
@@ -2009,6 +2038,7 @@ class SetupScriptTests(unittest.TestCase):
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertFalse(log.exists())
 
+    @macos_only
     def test_temp_fake_runs_install_and_rollback_without_verify(self) -> None:
         p, calls = self.guarded()
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -2073,6 +2103,7 @@ class SetupScriptTests(unittest.TestCase):
         self.assertIn("    Defaults>root !requiretty    Defaults!%s env_reset, timestamp_timeout=0" % HELPER_PATH, text)
         self.assertEqual(len([ln for ln in text.splitlines() if "Defaults!" in ln]), 1)   # the entry is not also on its own line
 
+    @macos_only
     def test_install_passes_when_the_listing_says_the_ticket_is_off(self) -> None:
         for name, listing in (
                 ("plain", self.real_listing()),
@@ -2092,6 +2123,7 @@ class SetupScriptTests(unittest.TestCase):
                 self.assertIn("SUDO -n -l", calls)
                 self.assertNotIn("rm -f /etc/sudoers.d", calls)
 
+    @macos_only
     def test_install_rolls_back_when_the_ticket_is_not_proven_off(self) -> None:
         cases = {
             "another file sets it later": (self.real_listing(user=("timestamp_timeout=0, timestamp_timeout=5",)), 0),
@@ -2158,6 +2190,7 @@ class SetupScriptTests(unittest.TestCase):
         (d / "sudo").chmod(0o755)
         return d
 
+    @macos_only
     def test_ticket_checks_pass_when_listed_off_and_a_plain_sudo_is_refused(self) -> None:   # round-5 LOW-4
         p, calls = self.guarded("--ticket-checks", fake_dir=self.checks_sudo_dir(self.real_listing(), true_rc=1))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -2165,6 +2198,7 @@ class SetupScriptTests(unittest.TestCase):
         self.assertNotIn("FAIL", p.stdout)
         self.assertIn("SUDO -n /usr/bin/true", calls)
 
+    @macos_only
     def test_ticket_checks_fail_when_a_plain_sudo_succeeds(self) -> None:   # the behavioural half, not a source-text check
         p, calls = self.guarded("--ticket-checks", fake_dir=self.checks_sudo_dir(self.real_listing(), true_rc=0))
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
@@ -2172,6 +2206,7 @@ class SetupScriptTests(unittest.TestCase):
         self.assertIn("roll back", p.stdout)          # the advice: roll back, never "sudo -k and verify again"
         self.assertNotIn("sudo -k", p.stdout)
 
+    @macos_only
     def test_ticket_checks_ask_for_the_listing_in_the_c_locale(self) -> None:   # the fake prints a German header otherwise
         p, calls = self.guarded("--ticket-checks", fake_dir=self.checks_sudo_dir(self.real_listing()))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -2183,6 +2218,7 @@ class SetupScriptTests(unittest.TestCase):
         self.assertEqual(p.returncode, 2)             # no temp fake and no --live: refuses before any call
         self.assertEqual(calls, "")
 
+    @macos_only
     def test_the_listing_macos_prints_passes_the_gate(self) -> None:   # the live install of 2026-11-23 rolled back on this
         listing = self.real_listing(user=(REAL_MACOS_USER_LINE,), runas=(
             "Defaults!/usr/local/bin/sudo-secretspec timestamp_timeout=0",
@@ -2192,6 +2228,7 @@ class SetupScriptTests(unittest.TestCase):
         self.assertIn("the sudo ticket is off", p.stdout)
         self.assertNotIn("unreadable", p.stdout)
 
+    @macos_only
     def test_quoted_values_are_ignored_unless_they_mention_the_ticket(self) -> None:
         bad = {
             "a quoted list hides a zero": 'env_keep+="X ,timestamp_timeout=0, Y", timestamp_timeout=15',
@@ -2257,6 +2294,7 @@ class SetupScriptTests(unittest.TestCase):
         p, calls = self.guarded("--behaviour-checks", fake_dir=self.behaviour_sudo_dir(status_out=status_out, **over))
         return p, calls
 
+    @macos_only
     def test_behaviour_checks_pass_on_a_healthy_install(self) -> None:
         p, calls = self.behaviour()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -2273,6 +2311,7 @@ class SetupScriptTests(unittest.TestCase):
         i_revoke = next(i for i, ln in enumerate(lines) if " revoke [" in ln)
         self.assertLess(i_status, i_revoke, calls)
 
+    @macos_only
     def test_behaviour_checks_pass_when_a_window_is_open_and_skip_revoke(self) -> None:
         p, calls = self.behaviour(status=(0, ""), exec=(0, ""))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -2281,6 +2320,7 @@ class SetupScriptTests(unittest.TestCase):
         self.assertNotIn("SUDO -n %s revoke [" % HELPER_PATH, calls)   # active window must not be revoked
         self.assertIn("SUDO -n %s revoke extra [" % HELPER_PATH, calls)
 
+    @macos_only
     def test_behaviour_checks_catch_each_failure_for_the_right_reason(self) -> None:
         for name, kw, said in (
                 ("grant ran without a password", {"grant": (0, "")}, "grant ran WITHOUT a password"),
@@ -2306,6 +2346,7 @@ class SetupScriptTests(unittest.TestCase):
                 if name == "exec inconclusive when status failed":
                     self.assertNotIn("exited 75 (want 75)", p.stdout)
 
+    @macos_only
     def test_behaviour_checks_accept_not_allowed_as_sudos_refusal(self) -> None:   # a non-admin user: no password rule at all
         na = "Sorry, user x is not allowed to execute '/usr/local/libexec/sudo-ask-granted grant 60s' as root on h."
         mn = "Sorry, user x may not run sudo on h."
@@ -2591,6 +2632,7 @@ exit 0
         for name in ("status --check", "read_grant", "exec --"):
             self.assertNotIn(name, src)
 
+    @macos_only
     def test_status(self) -> None:
         p = self.run_client("--status")
         self.assertEqual(p.returncode, 1)
@@ -2709,6 +2751,7 @@ exit 0
             if c.startswith("sudo "):
                 self.assertTrue(c.startswith(("sudo -k", "sudo -n %s revoke" % self.fakes["sudo-ask-granted"])), c)
 
+    @macos_only
     def test_first_use_after_expiry_pings_once(self) -> None:
         marker = self.state / "xdg" / "sudo-ask" / "window-expires"
         marker.parent.mkdir(parents=True)

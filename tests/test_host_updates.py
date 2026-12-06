@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import subprocess
 from pathlib import Path
+
+import pytest
 
 RUNNER_TMPL = Path(__file__).resolve().parents[1] / "roles/site_agents/templates/host-updates.sh.j2"
 
@@ -28,6 +31,13 @@ def _write_exec(path: Path, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
 
+# The runner is a macOS script: it calls the Homebrew coreutils by their g-prefixed names (gsort,
+# greadlink, gstat, gtee, gdate). Without them (a plain Linux box) `--list` prints nothing.
+_G_TOOLS = ("gsort", "greadlink", "gstat", "gtee", "gdate")
+_MISSING_G_TOOLS = [tool for tool in _G_TOOLS if shutil.which(tool) is None]
+
+
+@pytest.mark.skipif(bool(_MISSING_G_TOOLS), reason=f"host-updates needs Homebrew coreutils; missing {_MISSING_G_TOOLS}")
 def test_host_updates_discovery_ordering_masking_and_isolation(tmp_path: Path) -> None:
     primary = tmp_path / "host-updates.d"
     override = tmp_path / "override.d"

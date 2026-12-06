@@ -984,8 +984,11 @@ class FleetWatchDiscussionsAndWatchDir(Harness):
             {"kind": "issues", "repo": "o/r", "number": 30},
             {"kind": "bogus", "repo": "o/r", "number": 31},
         ]))
-        # 2. Deeply nested JSON triggering RecursionError -> skipped safely without aborting check.
-        (wd / "11-deep.json").write_text("[" * 5000 + "]" * 5000)
+        # 2. Deeply nested JSON (as deep as the 64 KiB cap allows) -> skipped safely without aborting check.
+        #    Whether the parser raises RecursionError or parses it (and the record check then rejects a
+        #    list of lists with ValueError) depends on the Python behind /usr/bin/python3: at 32000
+        #    levels 3.9 to 3.13 raise, 3.14 parses; at 5000 levels 3.12 and newer parse.
+        (wd / "11-deep.json").write_text("[" * 32000 + "]" * 32000)
         # 3. FIFO and oversized file (> 64 KiB) skipped safely.
         os.mkfifo(wd / "12-fifo.json")
         (wd / "13-big.json").write_text(json.dumps({"kind": "issues", "repo": "o/r", "number": 32, "pad": "x" * 70000}))
@@ -999,7 +1002,7 @@ class FleetWatchDiscussionsAndWatchDir(Harness):
         # --dry-run must NOT write fleet-watch.log even when malformed drop-ins warn on stderr.
         r_dry = self.check("--dry-run")
         self.assertIn("watch.d/10-mixed.json skipped", r_dry.stderr)
-        self.assertIn("watch.d/11-deep.json skipped: RecursionError", r_dry.stderr)
+        self.assertRegex(r_dry.stderr, r"watch\.d/11-deep\.json skipped: (RecursionError|ValueError)")
         self.assertFalse((self.state / "fleet-watch.log").exists())
 
         # Real check enrolls ONLY 20-good.json (not 30 from the half-bad 10-mixed.json).
