@@ -637,48 +637,118 @@ def _ingest_metadata(
     return result
 
 
+_SENSITIVE_TERMS = ("token", "cred", "auth")
+_SENSITIVE_NAMES = frozenset({"installation_id", "google_accounts.json"})
+
+
+def _sensitive_part(part: str) -> bool:
+    folded = part.casefold()
+    return folded in _SENSITIVE_NAMES or any(term in folded for term in _SENSITIVE_TERMS)
+
+
 def _sensitive_name(path: Path) -> bool:
-    for part in path.parts:
-        folded = part.casefold()
-        if any(term in folded for term in ("token", "cred", "auth")):
-            return True
-        if folded in {"installation_id", "google_accounts.json"}:
-            return True
-    return False
+    return any(_sensitive_part(part) for part in path.parts)
+
+
+MAX_BRAIN_DEPTH = 64  # deeper trees are not walked and mark the walk incomplete
+_DIR_FLAGS = (
+    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+)
+
+
+def _brain_walk(
+    session: Session,
+) -> tuple[list[tuple[Path, tuple[str, ...], os.stat_result | None]], bool]:
+    """Allow-listed brain files as ((path, relative parts, lstat or None), complete).
+
+    ``complete`` is False when a directory could not be opened or listed or an
+    entry's type could not be read, so the caller never treats a partial walk
+    as a finished one.
+
+    Every directory is opened ``O_NOFOLLOW|O_DIRECTORY`` relative to its parent's
+    descriptor and listed through that descriptor, so a directory swapped for a
+    symlink during the walk is refused instead of followed, and nothing below
+    the (non-symlink) brain root can resolve outside it. Directory entries
+    carry the file type, so no per-file ``is_symlink``/``is_file``/``resolve``
+    syscalls are needed. A sensitive directory name prunes its whole subtree,
+    which matches checking every path part.
+    """
+    root = session.brain_root
+    if root.is_symlink() or not root.is_dir():
+        return [], True
+    out: list[tuple[Path, tuple[str, ...], os.stat_result | None]] = []
+    complete = True
+
+    def visit(fd: int, parts: tuple[str, ...]) -> None:
+        nonlocal complete
+        if len(parts) >= MAX_BRAIN_DEPTH:
+            complete = False
+            return
+        try:
+            with os.scandir(fd) as entries:
+                listing = list(entries)
+        except OSError:
+            complete = False
+            return
+        for entry in listing:
+            name = entry.name
+            try:
+                if entry.is_symlink() or _sensitive_part(name):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    try:
+                        child = os.open(name, _DIR_FLAGS, dir_fd=fd)
+                    except OSError:
+                        complete = False
+                        continue
+                    try:
+                        visit(child, (*parts, name))
+                    finally:
+                        os.close(child)
+                    continue
+                if (
+                    Path(name).suffix.lower() not in ALLOWED_BRAIN_EXTENSIONS
+                    or not entry.is_file(follow_symlinks=False)
+                ):
+                    continue
+            except OSError:
+                complete = False
+                continue
+            try:
+                info: os.stat_result | None = entry.stat(follow_symlinks=False)
+            except OSError:
+                info = None
+            out.append((root.joinpath(*parts, name), (*parts, name), info))
+
+    try:
+        root_fd = os.open(root, _DIR_FLAGS)
+    except OSError:
+        return [], False
+    try:
+        visit(root_fd, ())
+    finally:
+        os.close(root_fd)
+    out.sort(key=lambda item: item[1])
+    return out, complete
+
+
+def _brain_entries(
+    session: Session,
+) -> list[tuple[Path, tuple[str, ...], os.stat_result | None]]:
+    return _brain_walk(session)[0]
 
 
 def _brain_files(session: Session) -> list[Path]:
-    root = session.brain_root
-    if root.is_symlink() or not root.is_dir():
-        return []
-    out: list[Path] = []
-    for path in sorted(root.rglob("*")):
-        try:
-            relative = path.relative_to(root)
-        except ValueError:
-            continue
-        if (
-            _sensitive_name(relative)
-            or path.suffix.lower() not in ALLOWED_BRAIN_EXTENSIONS
-        ):
-            continue
-        if path.is_symlink() or not path.is_file():
-            continue
-        parent = root
-        has_symlink_parent = False
-        for part in relative.parts[:-1]:
-            parent = parent / part
-            if parent.is_symlink():
-                has_symlink_parent = True
-                break
-        if has_symlink_parent:
-            continue
-        try:
-            path.resolve(strict=True).relative_to(root.resolve(strict=True))
-        except (OSError, ValueError):
-            continue
-        out.append(path)
-    return out
+    return [path for path, _, _ in _brain_entries(session)]
+
+
+def _contained(path: Path, root: Path) -> bool:
+    """True when ``path`` still resolves under ``root`` (no swapped ancestor)."""
+    try:
+        path.resolve(strict=True).relative_to(root.resolve(strict=True))
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def _read_brain_file(path: Path) -> bytes | None:
@@ -692,6 +762,42 @@ def _read_brain_file(path: Path) -> bytes | None:
             return None
         raw = source.read(MAX_BRAIN_FILE_BYTES + 1)
         return raw if len(raw) <= MAX_BRAIN_FILE_BYTES else None
+
+
+BRAIN_REWALK_NS = 6 * 3600 * 1_000_000_000
+_BRAIN_GATE_KEY = ""  # no relative path can be empty
+
+
+def _brain_gate(session: Session) -> tuple[list, int] | None:
+    """Cheap stamp of what normally changes while a conversation is live.
+
+    Plain ``lstat`` of the DB, its WAL, the meta file and the brain root; no
+    SQLite handle and no header read.
+    """
+    newest = 0
+    stamps: list = []
+    candidates = []
+    if session.db_path is not None:
+        candidates.append(session.db_path)
+        candidates.append(session.db_path.with_name(session.db_path.name + "-wal"))
+    candidates.append(session.meta_path)
+    candidates.append(session.brain_root)
+    for path in candidates:
+        if path is None:
+            stamps.append(None)
+            continue
+        try:
+            info = path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            stamps.append(None)
+            continue
+        except OSError:
+            return None
+        newest = max(newest, info.st_mtime_ns)
+        stamps.append(file_stamp(info))
+    if stamps[-1] is None:
+        return None
+    return stamps, newest
 
 
 def _ingest_brain(
@@ -709,20 +815,34 @@ def _ingest_brain(
         if dry_run
         else load_stat_checkpoint(store, PRODUCER, checkpoint_uri, ADAPTER_VERSION)
     )
+    gate = None if dry_run else _brain_gate(session)
+    if gate is not None:
+        recorded = previous.get(_BRAIN_GATE_KEY)
+        if (
+            isinstance(recorded, list)
+            and len(recorded) == 2
+            and isinstance(recorded[0], int)
+            and 0 <= scan_started_ns - recorded[0] < BRAIN_REWALK_NS
+            and checkpoint_matches(recorded, gate[0], gate[1])
+        ):
+            # Dormant session: DB, WAL, meta and brain root are unchanged since a
+            # complete walk under BRAIN_REWALK_NS ago. Re-walk at most that late.
+            result["skipped"] += 1
+            return result
     current = {}
-    for path in _brain_files(session):
-        relative = path.relative_to(session.brain_root).as_posix()
-        try:
-            info = path.stat(follow_symlinks=False)
-            if not stat.S_ISREG(info.st_mode):
-                continue
-        except OSError:
+    entries, settled = _brain_walk(session)
+    for path, parts, info in entries:
+        relative = "/".join(parts)
+        if info is None:
             result["gaps"] += _record_gap(
                 store,
                 session.source_uri,
                 "allow-listed brain artifact unavailable",
                 dry_run=dry_run,
             )
+            settled = False
+            continue
+        if not stat.S_ISREG(info.st_mode):
             continue
         stamp = file_stamp(info)
         if info.st_size <= MAX_BRAIN_FILE_BYTES and checkpoint_matches(
@@ -730,6 +850,17 @@ def _ingest_brain(
         ):
             current[relative] = previous[relative]
             result["skipped"] += 1
+            continue
+        if info.st_mtime_ns + RACY_WINDOW_NS >= scan_started_ns:
+            settled = False
+        if not _contained(path, session.brain_root):
+            result["gaps"] += _record_gap(
+                store,
+                session.source_uri,
+                "allow-listed brain artifact unavailable",
+                dry_run=dry_run,
+            )
+            settled = False
             continue
         try:
             raw = (
@@ -742,6 +873,7 @@ def _ingest_brain(
                 "allow-listed brain artifact unavailable",
                 dry_run=dry_run,
             )
+            settled = False
             continue
         if raw is None:
             result["gaps"] += _record_gap(
@@ -772,11 +904,19 @@ def _ingest_brain(
             try:
                 after = file_stamp(path.stat(follow_symlinks=False))
             except OSError:
+                settled = False
                 continue
             if stamp == after:
                 current[relative] = [scan_started_ns, stamp]
-    if not dry_run and current != previous:
-        save_stat_checkpoint(store, PRODUCER, checkpoint_uri, ADAPTER_VERSION, current)
+            else:
+                settled = False
+    if not dry_run:
+        if settled and gate is not None:
+            current[_BRAIN_GATE_KEY] = [scan_started_ns, gate[0]]
+        if current != previous:
+            save_stat_checkpoint(
+                store, PRODUCER, checkpoint_uri, ADAPTER_VERSION, current
+            )
     return result
 
 

@@ -200,6 +200,20 @@ class TestCycle(CycleTestCase):
         self.assertTrue((self.data / "cycle.log.1").exists())
         self.assertLess((self.data / "cycle.log").stat().st_size, 4096)
 
+    def test_agy_scan_runs_hourly_not_every_cycle(self) -> None:
+        self.assertEqual(self.run_cycle().returncode, 0)
+        self.assertTrue(self.ran("s1_agy"))
+        self.assertTrue((self.data / "agy-scan.last-ok").exists())
+        (self.stubs / "s1_agy.ran").unlink()
+        self.assertEqual(self.run_cycle().returncode, 0)
+        self.assertFalse(self.ran("s1_agy"))
+        self.assertTrue(self.ran("s1_claude"))
+        self.assertIn("step=agy-scan status=skipped reason=min-interval", self.log())
+        old = time.time() - 3600
+        os.utime(self.data / "agy-scan.last-ok", (old, old))
+        self.assertEqual(self.run_cycle().returncode, 0)
+        self.assertTrue(self.ran("s1_agy"))
+
     def test_quiet_hours_skips_search_index(self) -> None:
         result = self.run_cycle("--quiet-hours", "--quiet-hours-start", "0", "--quiet-hours-end", "24")
         self.assertEqual(result.returncode, 0)

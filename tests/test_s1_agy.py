@@ -257,6 +257,158 @@ class TestAgyEncodingAndIngest(AgyTestCase):
         self.assertEqual(result["created"], 0)
         self.assertEqual(result["failed"], 0)
 
+    def _age_dormant_session(self) -> Path:
+        brain = self.session.brain_root
+        brain.mkdir(parents=True)
+        artifact = brain / "notes.md"
+        artifact.write_bytes(b"dormant artifact")
+        old = time.time_ns() - adapter.RACY_WINDOW_NS - 1_000_000_000
+        for path in (self.session.db_path, artifact, brain):
+            os.utime(path, ns=(old, old))
+        return artifact
+
+    def test_dormant_session_skips_brain_walk_until_ttl_or_db_change(self) -> None:
+        artifact = self._age_dormant_session()
+        self.assertEqual(self.scan()["brain_files"], 1)
+        with mock.patch.object(
+            adapter, "_brain_walk", side_effect=AssertionError("walked")
+        ):
+            result = self.scan()
+        self.assertEqual(result["brain_files"], 0)
+        self.assertEqual(result["failed"], 0)
+        # An in-place edit is picked up only by the periodic re-walk (the documented lag).
+        artifact.write_bytes(b"edited later")
+        with mock.patch.object(
+            adapter, "_brain_walk", side_effect=AssertionError("walked")
+        ):
+            self.assertEqual(self.scan()["brain_files"], 0)
+        with mock.patch.object(adapter, "BRAIN_REWALK_NS", 0):
+            self.assertEqual(self.scan()["brain_files"], 1)
+
+    def test_db_activity_reopens_the_brain_walk(self) -> None:
+        self._age_dormant_session()
+        self.assertEqual(self.scan()["brain_files"], 1)
+        now = time.time_ns()
+        os.utime(self.session.db_path, ns=(now, now))
+        self.assertEqual(self.scan()["failed"], 0)
+        with mock.patch.object(adapter, "_brain_walk", return_value=([], True)) as walked:
+            self.scan()
+        walked.assert_called()
+
+    def test_failed_directory_listing_never_sets_the_dormant_gate(self) -> None:
+        self._age_dormant_session()
+        real_scandir = os.scandir
+
+        def failing(path):
+            if isinstance(path, int):
+                raise PermissionError("synthetic")
+            return real_scandir(path)
+
+        with mock.patch.object(adapter.os, "scandir", side_effect=failing):
+            self.assertEqual(self.scan()["brain_files"], 0)
+        # Not recorded as a finished walk: the next scan walks and ingests.
+        self.assertEqual(self.scan()["brain_files"], 1)
+
+    def test_directory_swapped_for_symlink_during_walk_is_refused(self) -> None:
+        brain = self.session.brain_root
+        (brain / "sub").mkdir(parents=True)
+        (brain / "sub" / "notes.md").write_bytes(b"inside")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "leak.md").write_bytes(b"outside")
+        real_open = os.open
+        swapped = []
+
+        def swapping(path, flags, *args, **kwargs):
+            if path == "sub" and not swapped:
+                swapped.append(True)
+                (brain / "sub").rename(brain / "sub-moved")
+                (brain / "sub").symlink_to(outside, target_is_directory=True)
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(adapter.os, "open", side_effect=swapping):
+            entries, complete = adapter._brain_walk(self.session)
+        self.assertTrue(swapped)
+        self.assertFalse(complete)
+        self.assertFalse(any("leak.md" in str(path) for path, _, _ in entries))
+
+    def test_read_refuses_path_whose_ancestor_became_a_symlink(self) -> None:
+        brain = self.session.brain_root
+        brain.mkdir(parents=True)
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "leak.md").write_bytes(b"outside")
+        (brain / "link").symlink_to(outside, target_is_directory=True)
+        entry = (brain / "link" / "leak.md", ("link", "leak.md"), (outside / "leak.md").lstat())
+        with mock.patch.object(adapter, "_brain_walk", return_value=([entry], True)):
+            result = self.scan()
+        self.assertEqual(result["brain_files"], 0)
+        self.assertGreaterEqual(result["gaps"], 1)
+
+    def test_too_deep_tree_is_incomplete_not_a_crash(self) -> None:
+        brain = self.session.brain_root
+        deep = brain
+        for index in range(adapter.MAX_BRAIN_DEPTH + 2):
+            deep = deep / f"d{index}"
+        deep.mkdir(parents=True)
+        (brain / "notes.md").write_bytes(b"x")
+        entries, complete = adapter._brain_walk(self.session)
+        self.assertFalse(complete)
+        self.assertEqual([parts for _, parts, _ in entries], [("notes.md",)])
+
+    def test_entry_type_failure_marks_walk_incomplete(self) -> None:
+        brain = self.session.brain_root
+        brain.mkdir(parents=True)
+        (brain / "notes.md").write_bytes(b"x")
+        real_scandir = os.scandir
+
+        class Boom:
+            name = "bad.md"
+
+            def is_symlink(self):
+                raise PermissionError("synthetic")
+
+        def scandir(fd):
+            real = real_scandir(fd)
+
+            class Wrapper:
+                def __enter__(self_inner):
+                    self_inner.entries = [Boom()] + list(real.__enter__())
+                    return iter(self_inner.entries)
+
+                def __exit__(self_inner, *exc):
+                    return real.__exit__(*exc)
+
+            return Wrapper()
+
+        with mock.patch.object(adapter.os, "scandir", side_effect=scandir):
+            entries, complete = adapter._brain_walk(self.session)
+        self.assertFalse(complete)
+        self.assertEqual([parts for _, parts, _ in entries], [("notes.md",)])
+
+    def test_brain_walk_ignores_symlinks_and_sensitive_directories(self) -> None:
+        brain = self.session.brain_root
+        (brain / "real").mkdir(parents=True)
+        (brain / "real" / "notes.md").write_bytes(b"real note")
+        (brain / "sub").mkdir()
+        (brain / "sub" / "ok.json").write_bytes(b"{}")
+        (brain / "auth_dir").mkdir()
+        (brain / "auth_dir" / "x.md").write_bytes(b"secret")
+        (brain / "linkdir").symlink_to(brain / "real", target_is_directory=True)
+        (brain / "linkfile.md").symlink_to(brain / "real" / "notes.md")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "leak.md").write_bytes(b"outside")
+        (brain / "escape").symlink_to(outside, target_is_directory=True)
+        found = {
+            "/".join(parts) for _, parts, _ in adapter._brain_entries(self.session)
+        }
+        self.assertEqual(found, {"real/notes.md", "sub/ok.json"})
+        self.assertEqual(
+            [path.name for path in adapter._brain_files(self.session)],
+            ["notes.md", "ok.json"],
+        )
+
     def test_aged_metadata_skips_content_and_event_assignment(self) -> None:
         meta = self.session.db_path.with_suffix(".meta")
         meta.write_bytes(b"old metadata")
