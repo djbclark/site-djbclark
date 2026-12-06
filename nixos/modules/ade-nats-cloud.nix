@@ -259,15 +259,16 @@ in
         message = "ade-nats-cloud requires the host firewall.";
       }
       {
-        assertion = builtins.match "100\\.[0-9]+\\.[0-9]+\\.[0-9]+" cfg.tailnetAddress != null;
-        message = "ade-nats-cloud tailnetAddress must be an explicit Tailscale IPv4 address.";
+        assertion =
+          builtins.match "100\\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\\.[0-9]+\\.[0-9]+" cfg.tailnetAddress != null;
+        message = "ade-nats-cloud tailnetAddress must be an explicit Tailscale IPv4 address in 100.64.0.0/10.";
       }
       {
         assertion =
           builtins.match "[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+" cfg.publicAddress != null
           && cfg.publicAddress != "0.0.0.0"
           && !(lib.hasPrefix "127." cfg.publicAddress)
-          && !(lib.hasPrefix "100." cfg.publicAddress);
+          && builtins.match "100\\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\\.[0-9]+\\.[0-9]+" cfg.publicAddress == null;
         message = "ade-nats-cloud publicAddress must be an explicit non-wildcard, non-loopback, non-tailnet IPv4 address.";
       }
       {
@@ -350,14 +351,20 @@ in
     environment.etc = lib.mkIf config.services.fail2ban.enable {
       "fail2ban/filter.d/ade-nats-cloud.conf".text = ''
         [Definition]
-        failregex = ^.* <HOST>:[0-9]+ - .*authentication error.*$
-                    ^.* <HOST>:[0-9]+ - .*Authentication Violation.*$
-                    ^.* <HOST>:[0-9]+ - .*Authorization Violation.*$
+        # Match either a bare peer "<HOST>:<port>" or a forwarded-prefix
+        # "<xff>/<HOST>:<port>" (always capturing the real socket peer <HOST>).
+        failregex = ^.*(?: |/)<HOST>:[0-9]+ - .*authentication error.*$
+                    ^.*(?: |/)<HOST>:[0-9]+ - .*Authentication Violation.*$
+                    ^.*(?: |/)<HOST>:[0-9]+ - .*Authorization Violation.*$
                     ^.*TLS handshake error from <HOST>:[0-9]+.*$
-                    ^.* <HOST>:[0-9]+ - .*websocket.*Error.*$
+                    ^.*(?: |/)<HOST>:[0-9]+ - .*websocket.*[Ee]rror.*$
         ignoreregex =
       '';
     };
+
+    systemd.tmpfiles.rules = [
+      "d ${cfg.dataDir} 0750 ade-nats-cloud ade-nats-cloud -"
+    ];
 
     systemd.services.ade-nats-cloud = {
       description = "ADE S9 air-gapped cloud-agent NATS WebSocket edge broker";
@@ -376,6 +383,9 @@ in
         Group = "ade-nats-cloud";
         ExecStartPre = [ "${pkgs.python3}/bin/python3 ${waitForTailnetAddress} ${cfg.tailnetAddress}" ];
         ExecStart = start;
+        # SIGHUP reloads TLS certificates only (for ACME reloadServices).
+        # Rotating publicBundleFile (account JWTs or revocations) requires
+        # `systemctl restart ade-nats-cloud.service` so start re-renders /run/ade-nats-cloud.
         ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
         LoadCredential = [ "public-bundle.json:${cfg.publicBundleFile}" ];
         AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];

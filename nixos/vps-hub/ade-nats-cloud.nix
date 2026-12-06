@@ -7,7 +7,8 @@
     # Keep enable = false until:
     # 1. A record cloud-nats.dclark.us -> 91.90.82.78 is live;
     # 2. /etc/credstore/ade-nats-cloud-public-bundle.json (public JWTs only, zero private seeds)
-    #    is provisioned on vps-hub;
+    #    is provisioned on vps-hub (note: bundle/revocation updates require `systemctl restart ade-nats-cloud.service`;
+    #    `reload` only reloads ACME TLS certificates);
     # 3. /etc/credstore/ade-nats-cloud-acme.env and acme.dnsProvider are provisioned for DNS-01.
     enable = false;
     fqdn = "cloud-nats.dclark.us";
