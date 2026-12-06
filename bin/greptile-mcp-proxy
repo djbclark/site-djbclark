@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """greptile-mcp-proxy: one shared local MCP endpoint for Greptile's review tools (stdlib only).
 
-Greptile's hosted MCP server (https://api.greptile.com/mcp, streamable HTTP) exposes 21 tools, ~47.7 KB of
-schemas. Review agents need eight of them. This daemon listens on 127.0.0.1:18808 at /mcp, adds the bearer key
-Greptile requires, and enforces an allowlist, so every agent TUI registers ONE keyless URL and carries only the
-eight schemas:
+Greptile's hosted MCP server (https://api.greptile.com/mcp, streamable HTTP) exposes 22 tools, ~47.7 KB of
+schemas. This daemon listens on 127.0.0.1:18808 at /mcp, adds the bearer key Greptile requires, and enforces
+an allowlist of 18 review + 0-credit Pro read tools (excluding mutating custom-rule writes and duplicate
+aliases), so every agent TUI registers ONE keyless URL:
 
-    get_me, list_pull_requests, get_merge_request, list_merge_request_comments,
-    list_code_reviews, get_code_review, trigger_code_review, search_greptile_comments
+    get_me, list_repositories, list_pull_requests, get_merge_request, list_merge_request_comments,
+    list_code_reviews, get_code_review, trigger_code_review, search_greptile_comments,
+    list_custom_rules, get_custom_rule, list_knowledge_bases, list_knowledge_base_documents,
+    get_knowledge_base_document, search_knowledge_base, list_analytics_filter_options,
+    get_analytics_overview, list_analytics_findings
 
   * tools/list results (JSON or SSE) are filtered to the allowlist; a tools/call for anything else is answered
     locally with a JSON-RPC error and NEVER forwarded. A batch that contains one is refused whole.
@@ -46,6 +49,7 @@ import urllib.parse
 ALLOWED_TOOLS = frozenset(
     {
         "get_me",
+        "list_repositories",
         "list_pull_requests",
         "get_merge_request",
         "list_merge_request_comments",
@@ -53,6 +57,15 @@ ALLOWED_TOOLS = frozenset(
         "get_code_review",
         "trigger_code_review",
         "search_greptile_comments",
+        "list_custom_rules",
+        "get_custom_rule",
+        "list_knowledge_bases",
+        "list_knowledge_base_documents",
+        "get_knowledge_base_document",
+        "search_knowledge_base",
+        "list_analytics_filter_options",
+        "get_analytics_overview",
+        "list_analytics_findings",
     }
 )
 UPSTREAM = "https://api.greptile.com/mcp"

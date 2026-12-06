@@ -23,10 +23,13 @@ import pytest
 BIN = Path(__file__).resolve().parent.parent / "bin" / "greptile-mcp-proxy"
 KEY = "grp_FAKEKEY_0123456789abcdef"
 ALLOWED = {
-    "get_me", "list_pull_requests", "get_merge_request", "list_merge_request_comments",
+    "get_me", "list_repositories", "list_pull_requests", "get_merge_request", "list_merge_request_comments",
     "list_code_reviews", "get_code_review", "trigger_code_review", "search_greptile_comments",
+    "list_custom_rules", "get_custom_rule", "list_knowledge_bases", "list_knowledge_base_documents",
+    "get_knowledge_base_document", "search_knowledge_base", "list_analytics_filter_options",
+    "get_analytics_overview", "list_analytics_findings",
 }
-EXTRA = {f"extra_tool_{i}" for i in range(13)}  # 21 upstream tools in all
+EXTRA = {f"extra_tool_{i}" for i in range(4)}  # 22 upstream tools in all
 
 
 @pytest.fixture()
