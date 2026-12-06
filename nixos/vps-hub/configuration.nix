@@ -19,6 +19,7 @@
     ./briefs.nix
     ./rex.nix
     ./ade-nats.nix
+    ./ade-nats-cloud.nix
     ../modules/google-proxy.nix
   ];
 

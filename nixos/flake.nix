@@ -80,6 +80,10 @@
         pkgs = nixpkgs.legacyPackages.x86_64-linux;
       };
 
+      checks.x86_64-linux.ade-nats-cloud = import ./tests/ade-nats-cloud.nix {
+        pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      };
+
       # services.google-proxy.homeLeg (modules/google-proxy.nix): enabled on vps-hub (2026-12-04) and off by default elsewhere
       # (vps-primary as committed; vps-hub with the enable forced off). The committed vps-hub must evaluate to the intended relay
       # (Google-only filter, no secret in the store, both credential files, firewall rule). Build-only (no VM): see
