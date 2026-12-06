@@ -342,6 +342,12 @@ hosts:
          note: "Local NATS health and monitoring endpoint; no public or tailnet listener."}
       - {port: 4422, bind: "127.0.0.1", owner: site, service: ade-nats-recovery-proof, status: planned,
          note: "Disposable isolated restore proof only, separate private store and credential; never production authority or an SSH forward to production."}
+      - {port: 443, bind: "91.90.82.78", owner: site, service: ade-nats-cloud-wss, status: planned,
+         note: "S9 air-gapped cloud-agent NATS WebSocket TLS 1.3 edge broker (cloud-nats.dclark.us). Explicit public IPv4 bind only (disjoint from Tailscale Serve briefs-web on 100.82.208.87:443)."}
+      - {port: 4223, bind: "100.82.208.87", owner: site, service: ade-nats-cloud, status: planned,
+         note: "S9 air-gapped cloud-agent NATS standard listener over Tailscale only (Mac BRIDGE/SYS intake); disjoint from ade-nats 4222; data /var/lib/ade-nats-cloud."}
+      - {port: 8223, bind: "127.0.0.1", owner: site, service: ade-nats-cloud-monitor, status: planned,
+         note: "Local S9 cloud-agent NATS health/monitoring endpoint; loopback only."}
 
 # ── Fleet device ports (android; stayturgid product defaults, for reference)
 fleet_defaults:
