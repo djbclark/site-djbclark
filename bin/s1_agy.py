@@ -650,41 +650,57 @@ def _sensitive_name(path: Path) -> bool:
     return any(_sensitive_part(part) for part in path.parts)
 
 
+_DIR_FLAGS = (
+    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+)
+
+
 def _brain_walk(
     session: Session,
 ) -> tuple[list[tuple[Path, tuple[str, ...], os.stat_result | None]], bool]:
     """Allow-listed brain files as ((path, relative parts, lstat or None), complete).
 
-    ``complete`` is False when a directory could not be listed, so the caller
-    never treats a partial walk as a finished one.
+    ``complete`` is False when a directory could not be opened or listed or an
+    entry's type could not be read, so the caller never treats a partial walk
+    as a finished one.
 
-    One ``os.scandir`` pass: directory entries carry the file type, so no
-    per-file ``is_symlink``/``is_file``/``resolve`` syscalls are needed.
-    Symlinked files and directories are never followed, so nothing below the
-    (non-symlink) brain root can resolve outside it. A sensitive directory name
-    prunes its whole subtree, which matches checking every path part.
+    Every directory is opened ``O_NOFOLLOW|O_DIRECTORY`` relative to its parent's
+    descriptor and listed through that descriptor, so a directory swapped for a
+    symlink during the walk is refused instead of followed, and nothing below
+    the (non-symlink) brain root can resolve outside it. Directory entries
+    carry the file type, so no per-file ``is_symlink``/``is_file``/``resolve``
+    syscalls are needed. A sensitive directory name prunes its whole subtree,
+    which matches checking every path part.
     """
     root = session.brain_root
     if root.is_symlink() or not root.is_dir():
         return [], True
-    complete = True
     out: list[tuple[Path, tuple[str, ...], os.stat_result | None]] = []
-    pending: list[tuple[str, tuple[str, ...]]] = [(os.fspath(root), ())]
-    while pending:
-        directory, parts = pending.pop()
+    complete = True
+
+    def visit(fd: int, parts: tuple[str, ...]) -> None:
+        nonlocal complete
         try:
-            with os.scandir(directory) as entries:
+            with os.scandir(fd) as entries:
                 listing = list(entries)
         except OSError:
             complete = False
-            continue
+            return
         for entry in listing:
             name = entry.name
             try:
                 if entry.is_symlink() or _sensitive_part(name):
                     continue
                 if entry.is_dir(follow_symlinks=False):
-                    pending.append((entry.path, (*parts, name)))
+                    try:
+                        child = os.open(name, _DIR_FLAGS, dir_fd=fd)
+                    except OSError:
+                        complete = False
+                        continue
+                    try:
+                        visit(child, (*parts, name))
+                    finally:
+                        os.close(child)
                     continue
                 if (
                     Path(name).suffix.lower() not in ALLOWED_BRAIN_EXTENSIONS
@@ -692,12 +708,22 @@ def _brain_walk(
                 ):
                     continue
             except OSError:
+                complete = False
                 continue
             try:
                 info: os.stat_result | None = entry.stat(follow_symlinks=False)
             except OSError:
                 info = None
-            out.append((Path(entry.path), (*parts, name), info))
+            out.append((root.joinpath(*parts, name), (*parts, name), info))
+
+    try:
+        root_fd = os.open(root, _DIR_FLAGS)
+    except OSError:
+        return [], False
+    try:
+        visit(root_fd, ())
+    finally:
+        os.close(root_fd)
     out.sort(key=lambda item: item[1])
     return out, complete
 
@@ -710,6 +736,15 @@ def _brain_entries(
 
 def _brain_files(session: Session) -> list[Path]:
     return [path for path, _, _ in _brain_entries(session)]
+
+
+def _contained(path: Path, root: Path) -> bool:
+    """True when ``path`` still resolves under ``root`` (no swapped ancestor)."""
+    try:
+        path.resolve(strict=True).relative_to(root.resolve(strict=True))
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def _read_brain_file(path: Path) -> bytes | None:
@@ -814,6 +849,15 @@ def _ingest_brain(
             continue
         if info.st_mtime_ns + RACY_WINDOW_NS >= scan_started_ns:
             settled = False
+        if not _contained(path, session.brain_root):
+            result["gaps"] += _record_gap(
+                store,
+                session.source_uri,
+                "allow-listed brain artifact unavailable",
+                dry_run=dry_run,
+            )
+            settled = False
+            continue
         try:
             raw = (
                 _read_brain_file(path) if info.st_size <= MAX_BRAIN_FILE_BYTES else None

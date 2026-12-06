@@ -299,15 +299,79 @@ class TestAgyEncodingAndIngest(AgyTestCase):
         self._age_dormant_session()
         real_scandir = os.scandir
 
-        def failing(path):
-            if os.fspath(path) == os.fspath(self.session.brain_root):
-                raise PermissionError("synthetic")
-            return real_scandir(path)
+        def failing(fd):
+            raise PermissionError("synthetic")
 
         with mock.patch.object(adapter.os, "scandir", side_effect=failing):
             self.assertEqual(self.scan()["brain_files"], 0)
         # Not recorded as a finished walk: the next scan walks and ingests.
         self.assertEqual(self.scan()["brain_files"], 1)
+
+    def test_directory_swapped_for_symlink_during_walk_is_refused(self) -> None:
+        brain = self.session.brain_root
+        (brain / "sub").mkdir(parents=True)
+        (brain / "sub" / "notes.md").write_bytes(b"inside")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "leak.md").write_bytes(b"outside")
+        real_open = os.open
+        swapped = []
+
+        def swapping(path, flags, *args, **kwargs):
+            if path == "sub" and not swapped:
+                swapped.append(True)
+                (brain / "sub").rename(brain / "sub-moved")
+                (brain / "sub").symlink_to(outside, target_is_directory=True)
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(adapter.os, "open", side_effect=swapping):
+            entries, complete = adapter._brain_walk(self.session)
+        self.assertTrue(swapped)
+        self.assertFalse(complete)
+        self.assertFalse(any("leak.md" in str(path) for path, _, _ in entries))
+
+    def test_read_refuses_path_whose_ancestor_became_a_symlink(self) -> None:
+        brain = self.session.brain_root
+        brain.mkdir(parents=True)
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "leak.md").write_bytes(b"outside")
+        (brain / "link").symlink_to(outside, target_is_directory=True)
+        entry = (brain / "link" / "leak.md", ("link", "leak.md"), (outside / "leak.md").lstat())
+        with mock.patch.object(adapter, "_brain_walk", return_value=([entry], True)):
+            result = self.scan()
+        self.assertEqual(result["brain_files"], 0)
+        self.assertGreaterEqual(result["gaps"], 1)
+
+    def test_entry_type_failure_marks_walk_incomplete(self) -> None:
+        brain = self.session.brain_root
+        brain.mkdir(parents=True)
+        (brain / "notes.md").write_bytes(b"x")
+        real_scandir = os.scandir
+
+        class Boom:
+            name = "bad.md"
+
+            def is_symlink(self):
+                raise PermissionError("synthetic")
+
+        def scandir(fd):
+            real = real_scandir(fd)
+
+            class Wrapper:
+                def __enter__(self_inner):
+                    self_inner.entries = [Boom()] + list(real.__enter__())
+                    return iter(self_inner.entries)
+
+                def __exit__(self_inner, *exc):
+                    return real.__exit__(*exc)
+
+            return Wrapper()
+
+        with mock.patch.object(adapter.os, "scandir", side_effect=scandir):
+            entries, complete = adapter._brain_walk(self.session)
+        self.assertFalse(complete)
+        self.assertEqual([parts for _, parts, _ in entries], [("notes.md",)])
 
     def test_brain_walk_ignores_symlinks_and_sensitive_directories(self) -> None:
         brain = self.session.brain_root
