@@ -1,0 +1,885 @@
+#!/usr/bin/env python3
+"""bg-fleet-offload — offload eligible local builds/tests away from the interactive Mac.
+
+Implements docs/fleet-load-distribution.md §VI.A–C (Phase 1B-4):
+- Exit 69: do not offload; caller (bgrun) falls through seamlessly to local execution.
+- Any other exit code: remote command ran and returned this exact exit code.
+"""
+from __future__ import annotations
+
+import base64
+import fnmatch
+import hashlib
+import json
+import os
+import platform
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+EX_NO_OFFLOAD = 69
+EX_TEMPFAIL = 75
+DEFAULT_PING_INTERVAL_S = 15.0
+DEFAULT_LEASE_TIMEOUT_S = 45.0
+
+HOST_BOUND_TOOLS = frozenset({
+    "adb",
+    "handqa",
+    "tart",
+    "container",
+    "launchctl",
+    "osascript",
+    "sudo",
+    "sudo-ask",
+    "paseo",
+    "ansible-playbook",
+    "open",
+    "pbcopy",
+    "pbpaste",
+    "bgrun",
+    "bg",
+    "bgb",
+    "ssh",
+    "scp",
+    "rsync",
+    "vi",
+    "vim",
+    "nvim",
+    "nano",
+    "emacs",
+    "less",
+    "more",
+    "top",
+    "htop",
+    "btm",
+    "tmux",
+    "screen",
+})
+
+MACOS_REQUIRED_TOOLS = frozenset({
+    "swift",
+    "xcodebuild",
+    "xcrun",
+    "codesign",
+    "brew",
+})
+
+LINUX_REQUIRED_TOOLS = frozenset({
+    "nix",
+    "nixos-rebuild",
+    "nixos-option",
+    "systemctl",
+})
+
+PORTABLE_ANY_TOOLS = frozenset({
+    "gradle",
+    "gradlew",
+    "ruff",
+    "shellcheck",
+    "ade-lint",
+    "actionlint",
+    "py-lint",
+})
+
+SHELL_NAMES = frozenset({
+    "sh", "bash", "zsh", "dash", "ksh", "mksh", "yash", "fish",
+    "tcsh", "csh", "nu", "elvish", "xonsh", "pwsh", "powershell",
+})
+
+INTERP_NAMES_RE = re.compile(r"^(python|python[0-9][0-9.]*|perl|ruby|node|bun|deno|osascript)$")
+PYTEST_SKIPPED_RE = re.compile(r"\b(\d+)\s+skipped\b")
+PYTEST_PASSED_RE = re.compile(r"\b(\d+)\s+passed\b")
+PYTEST_FAILED_RE = re.compile(r"\b(\d+)\s+(?:failed|error|errors|xfailed|xpassed)\b")
+
+
+def _note(msg: str) -> None:
+    print(f"bg: fleet: {msg}", file=sys.stderr, flush=True)
+
+
+def _ade_bin_dir() -> Path:
+    env_dir = (os.environ.get("ADE_FLEET_ADE_BIN") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return (Path.home() / "src" / "djbclark-ade" / "bin").resolve()
+
+
+def _import_ade_modules() -> tuple[Any, Any, Any] | None:
+    ade_bin = _ade_bin_dir()
+    if not ade_bin.is_dir():
+        return None
+    bin_str = str(ade_bin)
+    if bin_str not in sys.path:
+        sys.path.insert(0, bin_str)
+    try:
+        import ade_fleet_config  # type: ignore[import-not-found]
+        import ade_fleet_exec  # type: ignore[import-not-found]
+        import ade_fleet_router  # type: ignore[import-not-found]
+    except (ImportError, OSError, SyntaxError):
+        return None
+    return ade_fleet_config, ade_fleet_router, ade_fleet_exec
+
+
+def _git(repo: Path, args: list[str], *, text: bool = True, timeout: float = 30.0) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    env["GIT_CONFIG_COUNT"] = "1"
+    env["GIT_CONFIG_KEY_0"] = "core.hooksPath"
+    env["GIT_CONFIG_VALUE_0"] = "/dev/null"
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=text,
+        env=env,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _local_os_name() -> str:
+    override = (os.environ.get("BG_FLEET_LOCAL_OS") or "").strip().lower()
+    if override in ("macos", "linux"):
+        return override
+    return "macos" if platform.system().lower() == "darwin" else "linux"
+
+
+def _effective_tool_names(argv: list[str]) -> tuple[str, list[str]]:
+    """Return (primary_tool_basename, all_tool_tokens) unwrapping env/uv run/python -m."""
+    i = 0
+    tokens: list[str] = []
+    while i < len(argv):
+        base = Path(argv[i]).name.lower()
+        if base == "env":
+            i += 1
+            while i < len(argv) and (argv[i].startswith("-") or "=" in argv[i]):
+                i += 1
+            continue
+        if base == "uv" and i + 1 < len(argv) and argv[i + 1] == "run":
+            tokens.append("uv")
+            i += 2
+            while i < len(argv) and argv[i].startswith("-"):
+                i += 1
+            continue
+        if INTERP_NAMES_RE.match(base) and i + 2 < len(argv) and argv[i + 1] == "-m":
+            tokens.append(base)
+            tokens.append(argv[i + 2].lower())
+            return argv[i + 2].lower(), tokens
+        tokens.append(base)
+        return base, tokens
+    return "", tokens
+
+
+def _is_pytest_cmd(argv: list[str]) -> bool:
+    primary, tokens = _effective_tool_names(argv)
+    if primary in ("pytest", "py.test"):
+        return True
+    for tok in tokens:
+        if tok in ("pytest", "py.test"):
+            return True
+    for a in argv:
+        b = Path(a).name.lower()
+        if b in ("pytest", "py.test"):
+            return True
+    return False
+
+
+def _has_foreign_target(argv: list[str], top: Path, cwd: Path) -> str | None:
+    """Mirror bgrun's foreign_target check: return reason if cmd escapes repo or runs inline shell."""
+    top_real = top.resolve()
+    is_shell = any(Path(a).name.lower() in SHELL_NAMES for a in argv)
+    is_gradle = any(Path(a).name.lower() in ("gradle", "gradlew") for a in argv)
+    interp = 0
+    path_dirs = [Path(p).resolve() for p in os.environ.get("PATH", "").split(":") if p and Path(p).is_dir()]
+
+    for a in argv:
+        base = Path(a).name.lower()
+        if interp == 1:
+            if a in ("--eval", "--command", "-c", "-e", "-E") or a.startswith(("--eval=", "--command=")):
+                return f"inline interpreter code ({a})"
+            if a.startswith("-") and not a.startswith("--") and any(ch in a[1:] for ch in ("c", "e", "E")):
+                return f"inline interpreter code ({a})"
+            if a in ("-W", "-X", "-I", "-r"):
+                interp = 2
+            elif a == "-m" or not a.startswith("-"):
+                interp = 0
+        elif interp == 2:
+            interp = 1
+        if INTERP_NAMES_RE.match(base):
+            interp = 1
+        if is_shell:
+            if a in ("--command", "-Command", "-EncodedCommand", "-c", "-s") or a.startswith("--command="):
+                return f"shell command string ({a})"
+            if a.startswith("-") and not a.startswith("--") and any(ch in a[1:] for ch in ("c", "s")):
+                return f"shell command string ({a})"
+
+        if a in ("--project-dir", "--directory", "--manifest-path") or a.startswith(
+            ("--project-dir=", "--directory=", "--manifest-path=")
+        ):
+            return f"directory flag ({a.split('=', 1)[0]})"
+        if a.startswith("-") and not a.startswith("--") and "=" not in a:
+            if re.match(r"^-[A-Za-z]*C", a):
+                return f"directory flag -C ({a})"
+            if is_gradle and re.match(r"^-p", a):
+                return f"directory flag -p ({a})"
+
+        val = a
+        if "=" in a and (a.startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", a)):
+            val = a.split("=", 1)[1]
+        elif a.startswith("-") and not a.startswith("--") and len(a) > 2:
+            val = a[2:]
+
+        if not val:
+            continue
+        # Strip pytest nodeid suffix `path/to/test.py::TestClass::test_fn`
+        path_part = val.split("::", 1)[0] if "::" in val else val
+        cand = Path(path_part)
+        if not cand.is_absolute():
+            cand = cwd / cand
+        if not cand.exists():
+            continue
+        try:
+            full = cand.resolve()
+        except OSError:
+            return f"cannot resolve {path_part}"
+        try:
+            full.relative_to(top_real)
+            continue
+        except ValueError:
+            pass
+        # Allow executables located in PATH directories (e.g. /opt/homebrew/bin/pytest)
+        if val == a and "/" in val and full.is_file() and os.access(full, os.X_OK):
+            parent_real = full.parent
+            if any(parent_real == pd for pd in path_dirs):
+                continue
+        return f"path outside repo ({path_part})"
+    return None
+
+
+def _matches_any_glob(rel_path: str, patterns: tuple[str, ...] | list[str]) -> bool:
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    for pat in patterns:
+        p = pat.replace("\\", "/").lstrip("./")
+        if fnmatch.fnmatchcase(norm, p):
+            return True
+        if p.endswith("/**") and (norm == p[:-3] or norm.startswith(p[:-2])):
+            return True
+    return False
+
+
+def _referenced_repo_paths(argv: list[str], top: Path, cwd: Path) -> list[str]:
+    top_real = top.resolve()
+    rels: list[str] = []
+    try:
+        cwd_rel = str(cwd.resolve().relative_to(top_real))
+        if cwd_rel and cwd_rel != ".":
+            rels.append(cwd_rel)
+    except ValueError:
+        pass
+    for a in argv[1:]:
+        if a.startswith("-"):
+            continue
+        part = a.split("::", 1)[0] if "::" in a else a
+        cand = Path(part) if Path(part).is_absolute() else (cwd / part)
+        try:
+            real = cand.resolve()
+            rel = str(real.relative_to(top_real))
+            if rel and rel != ".":
+                rels.append(rel)
+        except (OSError, ValueError):
+            if not part.startswith("/") and ".." not in Path(part).parts:
+                rels.append(part)
+    return rels
+
+
+def _determine_required_os(
+    argv: list[str],
+    repo_cfg: dict[str, Any] | None,
+    default_build_os: str,
+    local_os: str,
+    ref_paths: list[str],
+) -> str:
+    env_os = (os.environ.get("BG_BUILD_OS") or "").strip().lower()
+    if env_os in ("same", "any", "macos", "linux"):
+        return local_os if env_os == "same" else env_os
+
+    primary, tokens = _effective_tool_names(argv)
+    all_t = {primary, *tokens}
+    if all_t & MACOS_REQUIRED_TOOLS:
+        return "macos"
+    if repo_cfg:
+        macos_pats = repo_cfg.get("macos_only_paths") or ()
+        if macos_pats and any(_matches_any_glob(p, macos_pats) for p in ref_paths):
+            return "macos"
+    if all_t & LINUX_REQUIRED_TOOLS:
+        return "linux"
+    if all_t & PORTABLE_ANY_TOOLS:
+        return "any"
+
+    repo_os_raw = (repo_cfg or {}).get("build_os") if (repo_cfg or {}).get("present") else None
+    repo_os = str(repo_os_raw or default_build_os or "same").lower()
+    if repo_os == "same":
+        return local_os
+    if repo_os in ("any", "macos", "linux"):
+        return repo_os
+    return local_os
+
+
+def _beacon_is_fresh(beacon: dict[str, Any] | None, stale_s: float, future_skew_s: float, now: float) -> bool:
+    if not isinstance(beacon, dict):
+        return False
+    ts = beacon.get("ts_epoch")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return False
+    age = now - float(ts)
+    return (-future_skew_s) <= age <= stale_s
+
+
+def _host_build_score(host_cfg: Any, beacon: dict[str, Any], local_os: str) -> float:
+    score = 0.0
+    if host_cfg.os == local_os:
+        score += 0.25
+    cores = beacon.get("eff_cores") or beacon.get("cores") or 1
+    load1 = beacon.get("load1")
+    if isinstance(cores, (int, float)) and cores > 0 and isinstance(load1, (int, float)):
+        score += max(0.0, 2.0 - (float(load1) / float(cores)))
+    mem_free = beacon.get("mem_free_mb")
+    mem_total = beacon.get("mem_total_mb")
+    if isinstance(mem_free, (int, float)) and isinstance(mem_total, (int, float)) and mem_total > 0:
+        score += float(mem_free) / float(mem_total)
+    return score
+
+
+def _select_candidate_hosts(
+    cfg: Any,
+    snap: dict[str, Any],
+    *,
+    local_host: str,
+    local_os: str,
+    required_os: str,
+    required_caps: set[str],
+    pinned_host: str | None,
+    now: float,
+) -> tuple[list[Any], dict[str, str]]:
+    interactive_host = str(snap.get("interactive_host") or "")
+    beacons = snap.get("beacons") or {}
+    stale_s = float(cfg.beacon_stale_seconds)
+    skew_s = float(cfg.beacon_future_skew_seconds)
+
+    candidates: list[tuple[float, Any]] = []
+    rejected: dict[str, str] = {}
+
+    for h in cfg.hosts:
+        if h.name == local_host:
+            rejected[h.name] = "local_host"
+            continue
+        if pinned_host and h.name != pinned_host:
+            continue
+        if not h.eligible_builds:
+            rejected[h.name] = "not_eligible_builds"
+            continue
+        if not h.ssh_alias:
+            rejected[h.name] = "missing_ssh_alias"
+            continue
+        if not h.allow_private_repos:
+            rejected[h.name] = "private_repo_disallowed"
+            continue
+        if not pinned_host and h.name == interactive_host:
+            rejected[h.name] = "interactive_host"
+            continue
+        if required_os in ("macos", "linux") and h.os != required_os:
+            rejected[h.name] = f"os_mismatch({h.os}!={required_os})"
+            continue
+        if required_caps and not required_caps.issubset(set(h.capabilities)):
+            missing = sorted(required_caps - set(h.capabilities))
+            rejected[h.name] = f"missing_caps({','.join(missing)})"
+            continue
+
+        b = beacons.get(h.name)
+        if not _beacon_is_fresh(b, stale_s, skew_s, now):
+            rejected[h.name] = "stale_or_missing_beacon"
+            continue
+        assert isinstance(b, dict)
+        if not pinned_host and b.get("profile") == "interactive":
+            rejected[h.name] = "beacon_profile_interactive"
+            continue
+        if b.get("admit_builds_ok") is not True:
+            rejected[h.name] = "admit_builds_false"
+            continue
+        if h.os == "macos" and cfg.headless_mac_require_ac_for_builds:
+            if b.get("on_ac_power") is not True:
+                rejected[h.name] = "not_on_ac_power"
+                continue
+            bpct = b.get("battery_pct")
+            if isinstance(bpct, (int, float)) and not isinstance(bpct, bool):
+                if float(bpct) < float(cfg.headless_mac_min_battery_pct):
+                    rejected[h.name] = f"low_battery({bpct}%)"
+                    continue
+
+        candidates.append((_host_build_score(h, b, local_os), h))
+
+    candidates.sort(key=lambda pair: (-pair[0], pair[1].name))
+    return [h for _, h in candidates], rejected
+
+
+def _should_trigger_offload(
+    local_host: str,
+    snap: dict[str, Any],
+    pinned_host: str | None,
+) -> bool:
+    if pinned_host:
+        return True
+    interactive_host = str(snap.get("interactive_host") or "")
+    if local_host and interactive_host and local_host == interactive_host:
+        return True
+    loc_b = (snap.get("beacons") or {}).get(local_host)
+    if isinstance(loc_b, dict):
+        if loc_b.get("profile") == "interactive":
+            return True
+        if loc_b.get("admit_builds_ok") is False:
+            return True
+    return False
+
+
+def _is_network_remote_url(url: str | None) -> bool:
+    if not url:
+        return False
+    return url.startswith(("https://", "http://", "ssh://", "git://")) or bool(
+        re.match(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:", url)
+    )
+
+
+def _safe_repo_slug(top: Path) -> str:
+    raw = re.sub(r"[^A-Za-z0-9._-]+", "-", top.name).strip("-._")
+    if not raw:
+        raw = "repo"
+    return raw[:64]
+
+
+def _prepare_sync_payload(
+    top: Path,
+    ade_fleet_exec: Any,
+    *,
+    extra_secret_patterns: tuple[str, ...],
+    max_file_bytes: int,
+    max_total_bytes: int,
+) -> tuple[dict[str, Any] | None, str | None]:
+    screen = ade_fleet_exec.screen_worktree_for_sync(
+        top,
+        max_file_bytes=max_file_bytes,
+        max_total_bytes=max_total_bytes,
+        extra_secret_patterns=extra_secret_patterns,
+    )
+    if not screen.get("ok"):
+        return None, str(screen.get("reason") or "worktree_screen_failed")
+
+    head_r = _git(top, ["rev-parse", "HEAD"])
+    if head_r.returncode != 0:
+        return None, "no_head_commit"
+    head_sha = head_r.stdout.strip()
+
+    origin_r = _git(top, ["remote", "get-url", "origin"])
+    raw_origin = origin_r.stdout.strip() if origin_r.returncode == 0 else ""
+    origin_url = raw_origin if _is_network_remote_url(raw_origin) else None
+
+    bundle_bytes: bytes | None = None
+    if origin_url:
+        unp_r = _git(top, ["rev-list", "--count", "HEAD", "--not", "--remotes=origin"])
+        if unp_r.returncode != 0:
+            return None, "unpushed_check_failed"
+        unpushed_n = int((unp_r.stdout.strip() or "0"))
+        if unpushed_n > 0:
+            bnd_r = _git(top, ["rev-list", "--boundary", "HEAD", "--not", "--remotes=origin"])
+            if bnd_r.returncode != 0:
+                return None, "unpushed_boundary_failed"
+            boundaries = [ln[1:].strip() for ln in bnd_r.stdout.splitlines() if ln.startswith("-") and len(ln) > 1]
+            if not boundaries:
+                return None, "no_common_origin_base"
+            for b_ref in boundaries:
+                unp_screen = ade_fleet_exec.screen_unpushed_commits(
+                    top,
+                    b_ref,
+                    max_file_bytes=max_file_bytes,
+                    max_total_bytes=max_total_bytes,
+                    extra_secret_patterns=extra_secret_patterns,
+                )
+                if not unp_screen.get("ok"):
+                    return None, str(unp_screen.get("reason") or "unpushed_screen_failed")
+            bun_r = _git(top, ["bundle", "create", "-", "HEAD", "--not", "--remotes=origin"], text=False, timeout=60.0)
+            if bun_r.returncode != 0:
+                return None, "git_bundle_failed"
+            bundle_bytes = bun_r.stdout
+    else:
+        # Local-only repo (no network origin): bundle HEAD directly if within size cap & clean of secrets
+        all_files_r = _git(top, ["ls-files", "-z"])
+        if all_files_r.returncode != 0:
+            return None, "git_ls_files_failed"
+        for rel in (p for p in all_files_r.stdout.split("\0") if p):
+            pat = ade_fleet_exec._matches_secret_pattern(rel, extra_secret_patterns, allow_safe_template=True)
+            if pat:
+                return None, f"secret_path:{rel} ({pat})"
+        bun_r = _git(top, ["bundle", "create", "-", "HEAD"], text=False, timeout=60.0)
+        if bun_r.returncode != 0:
+            return None, "git_bundle_failed"
+        bundle_bytes = bun_r.stdout
+
+    staged_r = _git(top, ["diff", "--binary", "--cached", "HEAD"], text=False)
+    if staged_r.returncode != 0:
+        return None, "staged_diff_failed"
+    unstaged_r = _git(top, ["diff", "--binary"], text=False)
+    if unstaged_r.returncode != 0:
+        return None, "unstaged_diff_failed"
+
+    untracked_tar: bytes | None = None
+    untracked_list = screen.get("untracked") or []
+    if untracked_list:
+        try:
+            untracked_tar = ade_fleet_exec.build_untracked_tar_bytes(top, untracked_list)
+        except (ade_fleet_exec.FleetExecError, OSError, ValueError) as exc:
+            return None, f"untracked_tar_failed:{exc}"
+
+    total_payload = (
+        len(bundle_bytes or b"")
+        + len(staged_r.stdout or b"")
+        + len(unstaged_r.stdout or b"")
+        + len(untracked_tar or b"")
+    )
+    if total_payload > max_total_bytes:
+        return None, f"sync_payload_too_large({total_payload}>{max_total_bytes})"
+
+    def _b64(data: bytes | None) -> str | None:
+        if not data:
+            return None
+        return base64.b64encode(data).decode("ascii")
+
+    return {
+        "head_sha": head_sha,
+        "origin_url": origin_url,
+        "bundle_b64": _b64(bundle_bytes),
+        "staged_patch_b64": _b64(staged_r.stdout),
+        "unstaged_patch_b64": _b64(unstaged_r.stdout),
+        "untracked_tar_b64": _b64(untracked_tar),
+    }, None
+
+
+def _collect_safe_env(ade_fleet_exec: Any) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for k in ade_fleet_exec.ALLOWED_CALLER_ENV:
+        v = os.environ.get(k)
+        if v is not None and not ade_fleet_exec.SECRET_ENV_KEY_RE.search(k):
+            out[k] = v
+    return out
+
+
+def _is_all_skipped_pytest(rc: int, captured_text: str) -> bool:
+    if rc == 5:
+        return True
+    if rc != 0:
+        return False
+    # Inspect the last ~40 lines for pytest's summary line
+    tail = "\n".join(captured_text.splitlines()[-40:])
+    if PYTEST_PASSED_RE.search(tail) or PYTEST_FAILED_RE.search(tail):
+        return False
+    m_skip = PYTEST_SKIPPED_RE.search(tail)
+    return bool(m_skip and int(m_skip.group(1)) > 0)
+
+
+def _execute_on_host(
+    host_cfg: Any,
+    req: dict[str, Any],
+    *,
+    ssh_timeout_s: float,
+    ping_interval_s: float,
+    capture_tail: bool,
+) -> tuple[int, str]:
+    ssh_override = (os.environ.get("BG_FLEET_SSH_CMD") or "").strip()
+    if ssh_override:
+        cmd = json.loads(ssh_override) if ssh_override.startswith("[") else [ssh_override, host_cfg.ssh_alias]
+    else:
+        remote_bin = (os.environ.get("BG_FLEET_REMOTE_EXEC") or "~/src/djbclark-ade/bin/ade-fleet-exec").strip()
+        cmd = [
+            "ssh",
+            "-o", "BatchMode=yes",
+            "-o", f"ConnectTimeout={max(1, int(ssh_timeout_s))}",
+            "-o", "ServerAliveInterval=10",
+            "-o", "ServerAliveCountMax=3",
+            str(host_cfg.ssh_alias),
+            remote_bin,
+        ]
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE if capture_tail else None,
+        stderr=subprocess.PIPE if capture_tail else None,
+    )
+    assert proc.stdin is not None
+    stop_hb = threading.Event()
+    captured_chunks: list[bytes] = []
+    cap_lock = threading.Lock()
+    cap_limit = 65536
+
+    def _pump(stream: Any, dst: Any) -> None:
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                try:
+                    dst.buffer.write(chunk)
+                    dst.buffer.flush()
+                except OSError:
+                    pass
+                with cap_lock:
+                    captured_chunks.append(chunk)
+                    # Keep bounded tail
+                    total = sum(len(c) for c in captured_chunks)
+                    while total > cap_limit and len(captured_chunks) > 1:
+                        total -= len(captured_chunks.pop(0))
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    pumps: list[threading.Thread] = []
+    if capture_tail:
+        if proc.stdout is not None:
+            t_out = threading.Thread(target=_pump, args=(proc.stdout, sys.stdout), daemon=True)
+            t_out.start()
+            pumps.append(t_out)
+        if proc.stderr is not None:
+            t_err = threading.Thread(target=_pump, args=(proc.stderr, sys.stderr), daemon=True)
+            t_err.start()
+            pumps.append(t_err)
+
+    def _cancel_handler(signum: int, _frame: Any) -> None:
+        stop_hb.set()
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        sys.exit(128 + signum)
+
+    old_int = signal.signal(signal.SIGINT, _cancel_handler)
+    old_term = signal.signal(signal.SIGTERM, _cancel_handler)
+    old_hup = signal.signal(signal.SIGHUP, _cancel_handler)
+
+    try:
+        payload_line = (json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            proc.stdin.write(payload_line)
+            proc.stdin.flush()
+        except OSError:
+            proc.wait(timeout=5)
+            return 255, ""
+
+        def _heartbeat() -> None:
+            ping = b'{"op":"ping"}\n'
+            while not stop_hb.wait(ping_interval_s):
+                if proc.poll() is not None:
+                    return
+                try:
+                    proc.stdin.write(ping)
+                    proc.stdin.flush()
+                except OSError:
+                    return
+
+        t_hb = threading.Thread(target=_heartbeat, daemon=True)
+        t_hb.start()
+        rc = proc.wait()
+        stop_hb.set()
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        for t in pumps:
+            t.join(timeout=2.0)
+        tail_text = b"".join(captured_chunks).decode("utf-8", errors="replace") if capture_tail else ""
+        return rc, tail_text
+    finally:
+        stop_hb.set()
+        signal.signal(signal.SIGINT, old_int)
+        signal.signal(signal.SIGTERM, old_term)
+        signal.signal(signal.SIGHUP, old_hup)
+
+
+def run_offload(argv: list[str], *, cwd: Path | None = None) -> int:
+    if not argv:
+        return EX_NO_OFFLOAD
+    if os.environ.get("BG_LOCAL_ONLY") == "1":
+        return EX_NO_OFFLOAD
+    if os.environ.get("BG_FLEET_OFFLOAD") == "0":
+        return EX_NO_OFFLOAD
+    if os.environ.get("ADE_FLEET_NO_RECURSION") == "1":
+        return EX_NO_OFFLOAD
+    if sys.stdin.isatty() and os.environ.get("BG_FLEET_ALLOW_TTY") != "1":
+        return EX_NO_OFFLOAD
+
+    primary, tokens = _effective_tool_names(argv)
+    if primary in HOST_BOUND_TOOLS or any(t in HOST_BOUND_TOOLS for t in tokens):
+        return EX_NO_OFFLOAD
+
+    mods = _import_ade_modules()
+    if mods is None:
+        return EX_NO_OFFLOAD
+    ade_fleet_config, ade_fleet_router, ade_fleet_exec = mods
+
+    try:
+        cfg = ade_fleet_config.load_fleet_config()
+    except (ade_fleet_config.FleetConfigError, OSError, ValueError):
+        return EX_NO_OFFLOAD
+
+    snap = ade_fleet_router.load_fleet_snapshot()
+    pinned_host = (os.environ.get("BG_FLEET_HOST") or "").strip() or None
+    enabled = bool((snap.get("settings") or {}).get("enabled", cfg.enabled))
+    if not enabled and not pinned_host:
+        return EX_NO_OFFLOAD
+
+    local_host = (
+        (os.environ.get("ADE_FLEET_LOCAL_HOST") or "").strip()
+        or (os.environ.get("LW_HOST_NAME") or "").strip()
+        or cfg.detect_local_host()
+    )
+    if not _should_trigger_offload(local_host, snap, pinned_host):
+        return EX_NO_OFFLOAD
+
+    work_cwd = (cwd or Path.cwd()).resolve()
+    top_r = _git(work_cwd, ["rev-parse", "--show-toplevel"])
+    if top_r.returncode != 0 or not top_r.stdout.strip():
+        return EX_NO_OFFLOAD
+    top = Path(top_r.stdout.strip()).resolve()
+    try:
+        rel_subdir = str(work_cwd.relative_to(top))
+    except ValueError:
+        return EX_NO_OFFLOAD
+    if not rel_subdir:
+        rel_subdir = "."
+
+    foreign = _has_foreign_target(argv, top, work_cwd)
+    if foreign:
+        return EX_NO_OFFLOAD
+
+    try:
+        repo_cfg = ade_fleet_config.load_repo_fleet_config(top)
+    except (ade_fleet_config.FleetConfigError, OSError, ValueError):
+        return EX_NO_OFFLOAD
+
+    ref_paths = _referenced_repo_paths(argv, top, work_cwd)
+    if repo_cfg:
+        local_only_pats = repo_cfg.get("local_only_paths") or ()
+        if local_only_pats and any(_matches_any_glob(p, local_only_pats) for p in ref_paths):
+            return EX_NO_OFFLOAD
+
+    local_os = _local_os_name()
+    required_os = _determine_required_os(argv, repo_cfg, cfg.default_build_os, local_os, ref_paths)
+    required_caps = set((repo_cfg or {}).get("required_capabilities") or ())
+
+    now = time.time()
+    candidates, rejected = _select_candidate_hosts(
+        cfg,
+        snap,
+        local_host=local_host,
+        local_os=local_os,
+        required_os=required_os,
+        required_caps=required_caps,
+        pinned_host=pinned_host,
+        now=now,
+    )
+    if not candidates:
+        if pinned_host:
+            _note(f"pinned host {pinned_host!r} ineligible ({rejected.get(pinned_host, 'not_found')}); running locally")
+        return EX_NO_OFFLOAD
+
+    max_file_bytes = ade_fleet_exec.DEFAULT_MAX_FILE_BYTES
+    if repo_cfg and isinstance(repo_cfg.get("max_untracked_file_mib"), (int, float)):
+        cap_mib = float(repo_cfg["max_untracked_file_mib"])
+        if cap_mib > 0:
+            max_file_bytes = min(max_file_bytes, int(cap_mib * 1024 * 1024))
+    max_total_bytes = ade_fleet_exec.DEFAULT_MAX_TOTAL_BYTES
+
+    sync_payload, sync_err = _prepare_sync_payload(
+        top,
+        ade_fleet_exec,
+        extra_secret_patterns=tuple(cfg.sync_deny_patterns),
+        max_file_bytes=max_file_bytes,
+        max_total_bytes=max_total_bytes,
+    )
+    if sync_err or sync_payload is None:
+        _note(f"sync refused ({sync_err}); running locally")
+        return EX_NO_OFFLOAD
+
+    wt_hash = hashlib.sha256(str(top).encode("utf-8")).hexdigest()[:12]
+    repo_slug = _safe_repo_slug(top)
+    safe_env = _collect_safe_env(ade_fleet_exec)
+    lease_s = float(os.environ.get("BG_FLEET_LEASE_TIMEOUT_S") or DEFAULT_LEASE_TIMEOUT_S)
+    ping_s = float(os.environ.get("BG_FLEET_PING_INTERVAL_S") or DEFAULT_PING_INTERVAL_S)
+    is_pytest = _is_pytest_cmd(argv)
+
+    tried: set[str] = set()
+    queue = list(candidates)
+    while queue:
+        target = queue.pop(0)
+        if target.name in tried:
+            continue
+        tried.add(target.name)
+        cross_os_pytest = is_pytest and (target.os != local_os)
+        _note(f"offloading `{argv[0]}` to {target.name} ({target.os}/{target.arch})")
+        req = {
+            "caller_host": local_host,
+            "repo_slug": repo_slug,
+            "wt_hash": wt_hash,
+            "head_sha": sync_payload["head_sha"],
+            "origin_url": sync_payload["origin_url"],
+            "rel_subdir": rel_subdir,
+            "argv": argv,
+            "env": safe_env,
+            "bundle_b64": sync_payload["bundle_b64"],
+            "staged_patch_b64": sync_payload["staged_patch_b64"],
+            "unstaged_patch_b64": sync_payload["unstaged_patch_b64"],
+            "untracked_tar_b64": sync_payload["untracked_tar_b64"],
+            "lease_timeout_s": lease_s,
+            "use_bgrun": True,
+            "use_caffeinate": target.os == "macos",
+        }
+        rc, tail_text = _execute_on_host(
+            target,
+            req,
+            ssh_timeout_s=float(cfg.ssh_connect_timeout_s),
+            ping_interval_s=ping_s,
+            capture_tail=cross_os_pytest,
+        )
+        if rc in (EX_TEMPFAIL, 255):
+            _note(f"{target.name} unavailable (exit {rc}); trying next host or local")
+            continue
+        if cross_os_pytest and _is_all_skipped_pytest(rc, tail_text):
+            _note(f"cross-OS pytest on {target.name} skipped all tests; retrying on same-OS or local")
+            same_os_left = [h for h in queue if h.os == local_os and h.name not in tried]
+            if same_os_left:
+                queue = same_os_left
+                continue
+            return EX_NO_OFFLOAD
+        return rc
+
+    return EX_NO_OFFLOAD
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    # Support both `bg-fleet-offload -- CMD...` and `bg-fleet-offload TOP -- CMD...`
+    if "--" in args:
+        idx = args.index("--")
+        cmd_args = args[idx + 1:]
+    else:
+        cmd_args = args
+    return run_offload(cmd_args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

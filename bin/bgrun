@@ -1081,6 +1081,7 @@ foreign_target() {
 offload_ok=0
 # A failed greadlink must leave this empty, never "./bg-offload" (a file in the caller's repo).
 bg_offload=$(greadlink -f "$0") && bg_offload="${bg_offload%/*}/bg-offload" || bg_offload=
+bg_fleet_offload=$(greadlink -f "$0") && bg_fleet_offload="${bg_fleet_offload%/*}/bg-fleet-offload" || bg_fleet_offload=
 offload_after="${BG_OFFLOAD_AFTER:-60}"
 if [ -x "$lw" ] && [ "${BG_ALLOW_LOCAL_CI_ONLY:-0}" != 1 ] \
     && top=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null) && [ -n "$top" ]; then
@@ -1106,10 +1107,13 @@ if [ -x "$lw" ] && [ "${BG_ALLOW_LOCAL_CI_ONLY:-0}" != 1 ] \
       [ "$no_route" = BG_OFFLOAD=0 ] || echo "bg: (no CI route to hand it to if the load gate holds it: $no_route)" >&2
     fi
   elif [ "$rc" = 0 ] && [ "$mode" = ci ] && ci_release "$@"; then
+    BG_LOCAL_ONLY=1
     echo "bg: $top runs full suites and builds on CI (load-watch ci); a release gates on CI and publishes here." >&2
   elif [ "$rc" = 0 ] && [ "$mode" = ci ] && bg_ticket_honour "$@"; then
+    BG_LOCAL_ONLY=1
     echo "bg: $top runs full suites and builds on CI (load-watch ci); djbclark's approval ticket $bg_ticket_used covers this local run (bgrun approve-local status)." >&2
   elif [ "$rc" = 0 ] && [ "$mode" = ci ] && bg_approval_consume "$@"; then
+    BG_LOCAL_ONLY=1
     echo "bg: $top runs full suites and builds on CI (load-watch ci); djbclark approved this one local run (bg approve-local), now used up." >&2
   elif [ "$rc" = 0 ] && [ "$mode" = ci ]; then
     # A build or full suite: to CI at once, no load wait and no slot (header); never run here. Not when the command
@@ -1148,6 +1152,16 @@ if [ -x "$lw" ] && [ "${BG_ALLOW_LOCAL_CI_ONLY:-0}" != 1 ] \
     echo "bg: reminder: $top runs locally pending a CI-first decision; see whether it can move to" >&2
     echo "bg: CI (GitHub runners, forgejo-ci skill), then: $lw ci decide $top ci|local \"...\"" >&2
   fi
+fi
+# Step 2 (fleet load distribution, 2026-12-06): offload eligible builds/tests away from interactive Mac.
+if [ "${BG_LOCAL_ONLY:-0}" != 1 ] && [ "${BG_FLEET_OFFLOAD:-1}" != 0 ] \
+    && [ "${ADE_FLEET_NO_RECURSION:-0}" != 1 ] && [ -x "$bg_fleet_offload" ]; then
+  "$bg_fleet_offload" -- "$@" &
+  fleet_pid=$!
+  trap 'kill "$fleet_pid" 2>/dev/null; exit 143' TERM INT HUP
+  wait "$fleet_pid"; fleet_rc=$?
+  trap - TERM INT HUP
+  [ "$fleet_rc" = 69 ] || exit "$fleet_rc"
 fi
 is_test=0
 for a in "$@"; do
