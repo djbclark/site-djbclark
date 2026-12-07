@@ -31,11 +31,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795980477,
-        "narHash": "sha256-hHEu1xdD7KrpOmTJti/JtSn+BLq4LOP25JDf45k/F2s=",
+        "lastModified": 1796421907,
+        "narHash": "sha256-9TRR69IzO7kb9ZUHuxIAuIwvSLkSHuqFSIKa/umaHrE=",
         "owner": "djbclark",
         "repo": "bot-briefs",
-        "rev": "a1c133424538d867d3e7ca847a0c62f92689b4ff",
+        "rev": "57f7c9bef1685a15736220bc6e5c47588d63f854",
         "type": "github"
       },
       "original": {
@@ -51,11 +51,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795168368,
-        "narHash": "sha256-D35n2Q2v1KrlF9LS/pFl8Z3EBMJW6qvPw5q4HMbXXLg=",
+        "lastModified": 1796026689,
+        "narHash": "sha256-D95UsazXHYGv3cCKoiKAdkWttY+IewbtrCy1IB/b7rQ=",
         "owner": "nix-community",
         "repo": "disko",
-        "rev": "44761d4f745b95e037458a0e57133c5700c8e320",
+        "rev": "b4b178f363e2e301a6137d734414b1c0182690aa",
         "type": "github"
       },
       "original": {
@@ -104,11 +104,11 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1795963614,
-        "narHash": "sha256-n1a5xx+EsopmJXtW7iCKm/ZdWxndx4FJT8ZFpGbvkXo=",
+        "lastModified": 1796497007,
+        "narHash": "sha256-OLXAYm7X3o5DT6GcQrD/RzZ5EzR1gPrAja/KVTvVoYI=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "9aa1957a97793db1ac0df0b9f6a9d1da286a24f9",
+        "rev": "3c1b4aef12b6d7161428c0a4caf721a9ebc69277",
         "type": "github"
       },
       "original": {
@@ -125,7 +125,6 @@
         ]
       },
       "locked": {
-        "allRefs": true,
         "lastModified": 1796589967,
         "narHash": "sha256-w1v0Q5/i73mnHejEPJ4BRcFrVuWiDut6lY4LgNXJo68=",
         "ref": "refs/heads/main",
@@ -175,11 +174,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796189764,
-        "narHash": "sha256-RRkEaS1Sav8cfBJ68QbiVPtBFoUdJc79CGlDiVUbSZM=",
+        "lastModified": 1796568295,
+        "narHash": "sha256-/qM2aGHcwGdLcUuISRGbTG1ndXAAbD9yevbxHvVkqlk=",
         "owner": "frdminc",
         "repo": "sudo-secretspec",
-        "rev": "4cdccf8f17be855eb8815529fce597a967a46c35",
+        "rev": "96f8c3a421f932de577af4a4b4b707b6c24fa2b7",
         "type": "github"
       },
       "original": {
