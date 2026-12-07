@@ -273,7 +273,7 @@
   programs.nix-ld.enable = true;
 
   # The host builds this configuration from git, never from /etc/nixos:
-  # github:djbclark/site-djbclark, branch deploy-vps-primary, flake in nixos/. Deploy =
+  # github:frdminc/site-djbclark, branch deploy-vps-primary, flake in nixos/. Deploy =
   # `git push origin master:deploy-vps-primary`, then `systemctl start nixos-upgrade` on
   # the host (or wait for the 04:00 run). Never run `nixos-rebuild` by hand on the host
   # (/etc/nixos holds no configuration on purpose).
@@ -290,7 +290,7 @@
   system.autoUpgrade = {
     enable = true;
     operation = "switch";
-    flake = "github:djbclark/site-djbclark/deploy-vps-primary?dir=nixos#vps-primary";
+    flake = "github:frdminc/site-djbclark/deploy-vps-primary?dir=nixos#vps-primary";
     upgrade = false;
     dates = "04:00";
     randomizedDelaySec = "45min";

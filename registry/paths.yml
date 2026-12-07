@@ -14,8 +14,8 @@ base_dir:
   path: ~/ops                # plain directory, never itself a git repo
   env_var: OPS_ROOT          # contract-level override for other sites
   checkouts:
-    - ~/ops/stayturgid       # public product (github.com/djbclark/stayturgid)
-    - ~/ops/site-public-djbclark    # private site repo (github.com/djbclark/site-djbclark)
+    - ~/ops/stayturgid       # public product (github.com/frdminc/stayturgid)
+    - ~/ops/site-public-djbclark    # private site repo (github.com/frdminc/site-djbclark)
   scratch: ~/ops/scratch     # stale checkouts parked here; deletion = operator call
 
 prefixes:
