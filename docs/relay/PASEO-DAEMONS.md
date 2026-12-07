@@ -1,18 +1,22 @@
 # Paseo daemons and saved-host edges
 
-Last checked 2026-12-05 by read-only `paseo --host wss://NAME.greyhound-sidemirror.ts.net:7263 daemon status --json`
+Edges re-verified 2026-12-07 (12 of 12 online); daemons first mapped 2026-12-05 by read-only `paseo --host wss://NAME.greyhound-sidemirror.ts.net:7263 daemon status --json`
 and `host ls`. A daemon is a Paseo daemon that answers on tailnet port 7263. Not daemons (7263 closed): defeat,
 grok-bot-box, pastebin, pastebin-1, get.
 
 ## Daemons
 
-| Label | serverId | Version | Notes |
-| --- | --- | --- | --- |
-| bigmac | `srv_3QHQeiJniWBD` | 0.19.1 | Main Mac. Daemon password set (D1.9a). |
-| mac | `srv_Tx7RCZhoP1fs` | 0.19.1 | Other Mac, being repurposed (2026-12-04). Status calls can time out at 1500 ms. |
-| dann | `srv_DIviLykMZPIM` | 0.18.1 | dann.dclark.us keeper. |
-| vps-hub | `srv_N-kMZYxz7uv1` | 0.18.2 | Hub. Same serverId as vps-primary, see below. |
-| vps-primary | `srv_N-kMZYxz7uv1` | 0.18.2 | Deprecated (operator 2026-11-29). Excluded from the mesh. |
+| Label | serverId | Notes |
+| --- | --- | --- |
+| bigmac | `srv_3QHQeiJniWBD` | Main Mac. Daemon password set (D1.9a). |
+| mac | `srv_Tx7RCZhoP1fs` | Other Mac, being repurposed (2026-12-04). Status calls can time out at 1500 ms. |
+| dann | `srv_DIviLykMZPIM` | dann.dclark.us keeper. |
+| vps-hub | `srv_N-kMZYxz7uv1` | Hub. Same serverId as vps-primary, see below. |
+| vps-primary | `srv_N-kMZYxz7uv1` | Deprecated (operator 2026-11-29); the operator ruled 2026-12-05 it is Paseo test use, ignore it. Excluded from the mesh. |
+
+Versions are not recorded here because they change with every install. Read them with
+`paseo --host wss://NAME.greyhound-sidemirror.ts.net:7263 daemon status --json` (a status call that times out still
+reports `daemonVersion` under `error.details`).
 
 vps-hub and vps-primary are separate boxes with separate processes. Their `~/.paseo/daemon-keypair.json` files carry the
 identical mtime (2026-10-18 16:17:40.885406671), so vps-hub was cloned from vps-primary's Paseo state and both daemons
@@ -62,7 +66,8 @@ between these daemons.
 
 `paseo host add` takes the target only as an argument, and a password rides in the URI (`wss://HOST:7263?password=...`).
 That puts it in argv. Use a script that builds the URI in-process from an environment variable supplied by
-`sudo-secretspec run`, and calls `client.addHost` from `@getpaseo/client`. Print only the registration id and status.
+`sudo-secretspec run`, and calls `client.addHost` from `@getpaseo/client`. Print only the registration id and status. Upstream request to add env/stdin input to `host add` and `host update`:
+[getpaseo/paseo discussion 12275](https://github.com/getpaseo/paseo/discussions/12275).
 
 ## Resolved finding: vps-primary could reach bigmac:7263
 
