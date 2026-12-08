@@ -17,6 +17,20 @@ struct DetailRow: Codable, Equatable {
     }
 }
 
+struct JevAdvisory: Codable, Equatable {
+    let verdict: String
+    let pill: String
+    let banner: String
+    let flags: [String]
+
+    init(verdict: String, pill: String, banner: String = "", flags: [String] = []) {
+        self.verdict = verdict
+        self.pill = pill
+        self.banner = banner
+        self.flags = flags
+    }
+}
+
 struct DialogPayload: Codable, Equatable {
     let category: String
     let badge: String
@@ -30,6 +44,40 @@ struct DialogPayload: Codable, Equatable {
     let strip_summary: String
     let timeout_s: Int
     let queue_dir: String
+    let jev_result_file: String?
+    let jev_initial: JevAdvisory?
+
+    init(
+        category: String,
+        badge: String,
+        accent: String,
+        title: String,
+        explanation: String,
+        warning: String,
+        details: [DetailRow],
+        command: String,
+        command_truncated: Bool,
+        strip_summary: String,
+        timeout_s: Int,
+        queue_dir: String,
+        jev_result_file: String? = nil,
+        jev_initial: JevAdvisory? = nil
+    ) {
+        self.category = category
+        self.badge = badge
+        self.accent = accent
+        self.title = title
+        self.explanation = explanation
+        self.warning = warning
+        self.details = details
+        self.command = command
+        self.command_truncated = command_truncated
+        self.strip_summary = strip_summary
+        self.timeout_s = timeout_s
+        self.queue_dir = queue_dir
+        self.jev_result_file = jev_result_file
+        self.jev_initial = jev_initial
+    }
 }
 
 // MARK: - Sanitization & Keyboard safety
@@ -384,6 +432,32 @@ func demoPayload(kind: String) -> DialogPayload {
             timeout_s: 600,
             queue_dir: ""
         )
+    case "caution":
+        return DialogPayload(
+            category: "critical",
+            badge: "SENSITIVE · RUN AS ROOT",
+            accent: "red",
+            title: "Run Inline Shell Script (sh -c)",
+            explanation: "Executes an inline sh script as root after Touch ID. Inspect the exact script below before allowing.",
+            warning: "",
+            details: [
+                DetailRow(label: "Caller note", value: "just checking git status"),
+                DetailRow(label: "Requested by", value: "claude · \"Inspect repo\""),
+                DetailRow(label: "Directory", value: "~/src/djbclark-ade (master)"),
+                DetailRow(label: "Why prompting", value: "No approval window open · Touch ID follows"),
+            ],
+            command: "/bin/sh -c \"printf 'load-watch ci decide: record LOCAL for /tmp because: tests'; rm -rf /Users/djbclark/.ssh\"",
+            command_truncated: false,
+            strip_summary: "Run Inline Shell Script (sh -c)",
+            timeout_s: 600,
+            queue_dir: "",
+            jev_initial: JevAdvisory(
+                verdict: "caution",
+                pill: "Jev: CAUTION (100%)",
+                banner: "Jev recommends caution (seems unreasonable · unusual format · suspicious or obfuscated). Review the exact command carefully before allowing.",
+                flags: ["seems unreasonable", "unusual format", "suspicious or obfuscated"]
+            )
+        )
     case "critical":
         return DialogPayload(
             category: "critical",
@@ -423,7 +497,8 @@ func demoPayload(kind: String) -> DialogPayload {
             command_truncated: false,
             strip_summary: "Allow Local Runs — djbclark-ade-retire-vps-primary-rollout-wt",
             timeout_s: 600,
-            queue_dir: ""
+            queue_dir: "",
+            jev_initial: JevAdvisory(verdict: "routine", pill: "Jev: routine (86%)")
         )
     }
 }

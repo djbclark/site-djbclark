@@ -93,8 +93,8 @@ func runSelfTests() -> Int32 {
     check(q.acquire(timeoutSeconds: 2.0), "queue acquire succeeds")
     q.release()
 
-    // 10. JSON round-trip decoding of demo payloads
-    for kind in ["approval", "root", "grant", "critical"] {
+    // 10. JSON round-trip decoding of demo payloads (including Jev caution & routine)
+    for kind in ["approval", "root", "grant", "critical", "caution"] {
         let p = demoPayload(kind: kind)
         if let data = try? JSONEncoder().encode(p),
            let dec = try? JSONDecoder().decode(DialogPayload.self, from: data) {
@@ -103,6 +103,9 @@ func runSelfTests() -> Int32 {
             check(false, "JSON encode/decode failed for \(kind)")
         }
     }
+    let cautionDemo = demoPayload(kind: "caution")
+    check(cautionDemo.jev_initial?.verdict == "caution", "caution demo carries Jev caution verdict")
+    check(!(cautionDemo.jev_initial?.banner.isEmpty ?? true), "caution demo carries caution banner text")
 
     // 11. Countdown formatting
     check(formatCountdown(600) == "10:00", "600s -> 10:00")

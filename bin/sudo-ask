@@ -44,6 +44,7 @@ PING=hermes-ping
 GATE=$(dirname "$(/usr/bin/readlink -f "${BASH_SOURCE[0]}")")/approval-gate
 DIALOG_BIN="$HOME/.local/libexec/sudo-ask-dialog/SudoAskDialog.app/Contents/MacOS/sudo-ask-dialog"
 CONTEXT_HELPER=$(dirname "$(dirname "$(/usr/bin/readlink -f "${BASH_SOURCE[0]}")")")/macos/sudo-ask-dialog/sudo_ask_context.py
+JEV_HELPER=$(dirname "$(dirname "$(/usr/bin/readlink -f "${BASH_SOURCE[0]}")")")/macos/sudo-ask-dialog/sudo_ask_jev.py
 [ $# -gt 0 ] || { echo "usage: sudo-ask [--no-window] [--reason TEXT] <command...> | --grant [DURATION] | --revoke | --status" >&2; exit 64; }
 
 LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/sudo-ask"
@@ -107,6 +108,9 @@ try_window() {
   fi
   cmd=""; local a; for a in "$@"; do cmd+="$(quote_arg "$a") "; done; cmd=${cmd% }
   log GRANTED-WINDOW
+  if [ -x "$DIALOG_BIN" ] && [ -f "$JEV_HELPER" ]; then
+    (/usr/bin/python3 -I "$JEV_HELPER" screen --request-id "win-$$-$(gdate +%s)-$RANDOM" --mode window --cwd "$PWD" --command "$cmd" --log "$LOG_DIR/jev.jsonl" --operator-decision GRANTED-WINDOW -- "$@" </dev/null >/dev/null 2>&1 &)
+  fi
   exec "$GATE" ask --gate sudo-ask --reason "sudo-ask" -- "$@"
 }
 # The first use after a window ended tells the operator once (best effort).
@@ -224,8 +228,20 @@ fi
 
 MAX_WAIT=${SUDO_ASK_MAX_WAIT:-600}
 dialog_pid=""
+jev_pid=""
+jev_req_id=""
 dialog_tmp=""
+record_jev_outcome() {
+  if [ -n "$jev_req_id" ] && [ -f "$JEV_HELPER" ]; then
+    /usr/bin/python3 -I "$JEV_HELPER" outcome --request-id "$jev_req_id" --mode interactive --decision "$1" --log "$LOG_DIR/jev.jsonl" </dev/null >/dev/null 2>&1 || true
+  fi
+}
 cleanup_dialog() {
+  if [ -n "$jev_pid" ]; then
+    kill "$jev_pid" 2>/dev/null || true
+    wait "$jev_pid" 2>/dev/null || true
+    jev_pid=""
+  fi
   if [ -n "$dialog_pid" ]; then
     kill "$dialog_pid" 2>/dev/null || true
     wait "$dialog_pid" 2>/dev/null || true
@@ -246,7 +262,9 @@ if [ -x "$DIALOG_BIN" ] && [ -f "$CONTEXT_HELPER" ]; then
   chmod 700 "$dialog_tmp"
   payload_file="$dialog_tmp/payload.json"
   decision_file="$dialog_tmp/decision"
+  jev_file="$dialog_tmp/jev.json"
   err_file="$dialog_tmp/err.log"
+  jev_req_id="int-$$-$(gdate +%s)-$RANDOM"
 
   ctx_args=(
     --cwd "$PWD"
@@ -256,6 +274,9 @@ if [ -x "$DIALOG_BIN" ] && [ -f "$CONTEXT_HELPER" ]; then
     --queue-dir "$LOG_DIR/queue"
     --parent-pid "$$"
   )
+  if [ -f "$JEV_HELPER" ]; then
+    ctx_args+=(--jev-result-file "$jev_file")
+  fi
   if [ -n "$grant_mode" ]; then
     ctx_args+=(--grant-mode --grant-duration "$grant_dur" --grant-expires-epoch "$grant_expires_epoch")
   fi
@@ -280,6 +301,10 @@ if [ -x "$DIALOG_BIN" ] && [ -f "$CONTEXT_HELPER" ]; then
     exit 1
   fi
 
+  if [ -f "$JEV_HELPER" ]; then
+    /usr/bin/python3 -I "$JEV_HELPER" screen --request-id "$jev_req_id" --mode interactive --payload-file "$payload_file" --out "$jev_file" --log "$LOG_DIR/jev.jsonl" -- "$@" </dev/null >/dev/null 2>&1 &
+    jev_pid=$!
+  fi
   dlg_args=(--payload "$payload_file" --decision-file "$decision_file" --parent-pid "$$")
   [ -n "$grant_mode" ] && dlg_args+=(--wait-signal-only)
   "$DIALOG_BIN" "${dlg_args[@]}" </dev/null >/dev/null 2>"$err_file" &
@@ -299,13 +324,16 @@ if [ -x "$DIALOG_BIN" ] && [ -f "$CONTEXT_HELPER" ]; then
   done
 
   case "$decision" in
-    ALLOW) ;;
+    ALLOW)
+      record_jev_outcome ALLOWED ;;
     DENY)
+      record_jev_outcome DENIED
       cleanup_dialog
       log DENIED
       echo "sudo-ask: denied" >&2
       exit 1 ;;
     TIMEOUT)
+      record_jev_outcome TIMEOUT
       cleanup_dialog
       log "DENIED(timeout)"
       echo "sudo-ask: timed out waiting" >&2

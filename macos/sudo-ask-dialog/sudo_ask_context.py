@@ -631,6 +631,7 @@ def build_payload(
     window_deny_reason: str = "",
     timeout_s: int = 600,
     queue_dir: str = "",
+    jev_result_file: str = "",
     parent_pid: int | None = None,
     env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -763,6 +764,7 @@ def build_payload(
         "strip_summary": info["strip_summary"],
         "timeout_s": max(1, int(timeout_s)),
         "queue_dir": queue_dir,
+        "jev_result_file": jev_result_file or None,
     }
 
 
@@ -780,6 +782,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--window-deny-reason", default="")
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--queue-dir", default="")
+    ap.add_argument("--jev-result-file", default="")
     ap.add_argument("--parent-pid", type=int, default=0)
     ap.add_argument("cmd", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
@@ -798,6 +801,7 @@ def main(argv: list[str] | None = None) -> int:
         window_deny_reason=a.window_deny_reason,
         timeout_s=a.timeout,
         queue_dir=a.queue_dir,
+        jev_result_file=a.jev_result_file,
         parent_pid=a.parent_pid or os.getppid(),
     )
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")

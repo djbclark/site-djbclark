@@ -17,12 +17,18 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLIENT = ROOT / "bin" / "sudo-ask"
 DIALOG_DIR = ROOT / "macos" / "sudo-ask-dialog"
 CTX_PATH = DIALOG_DIR / "sudo_ask_context.py"
+JEV_PATH = DIALOG_DIR / "sudo_ask_jev.py"
 BUILD_PATH = DIALOG_DIR / "build.py"
 
 _spec = importlib.util.spec_from_file_location("sudo_ask_context", str(CTX_PATH))
 assert _spec and _spec.loader
 ctx = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ctx)
+
+_jspec = importlib.util.spec_from_file_location("sudo_ask_jev", str(JEV_PATH))
+assert _jspec and _jspec.loader
+jev = importlib.util.module_from_spec(_jspec)
+_jspec.loader.exec_module(jev)
 
 macos_only = unittest.skipUnless(sys.platform == "darwin", "macOS-only")
 
@@ -255,6 +261,31 @@ exit 0
     FAKE_HELPER = """#!/bin/bash
 exit 0
 """
+    FAKE_JEV = """#!/usr/bin/env python3
+import json, pathlib, sys
+op = sys.argv[1] if len(sys.argv) > 1 else ""
+args = sys.argv[2:]
+def flag(name):
+    return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else ""
+log_path = flag("--log")
+out_path = flag("--out")
+req_id = flag("--request-id")
+mode = flag("--mode")
+if op == "screen":
+    res = {"verdict": "routine", "pill": "Jev: routine (95%)", "banner": "", "flags": [], "request_id": req_id, "mode": mode}
+    if out_path:
+        pathlib.Path(out_path).write_text(json.dumps(res) + "\\n", encoding="utf-8")
+    if log_path:
+        p = pathlib.Path(log_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"event": "screen", **res}) + "\\n")
+elif op == "outcome" and log_path:
+    p = pathlib.Path(log_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"event": "outcome", "request_id": req_id, "mode": mode, "operator_decision": flag("--decision")}) + "\\n")
+"""
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="sudo-ask-native-")
@@ -269,6 +300,7 @@ exit 0
             ("gate", self.FAKE_GATE),
             ("dialog", self.FAKE_DIALOG),
             ("helper", self.FAKE_HELPER),
+            ("jev", self.FAKE_JEV),
         ):
             f = base / name
             f.write_text(body, encoding="utf-8")
@@ -288,6 +320,10 @@ exit 0
             (
                 'CONTEXT_HELPER=$(dirname "$(dirname "$(/usr/bin/readlink -f "${BASH_SOURCE[0]}")")")/macos/sudo-ask-dialog/sudo_ask_context.py\n',
                 f"CONTEXT_HELPER={CTX_PATH}\n",
+            ),
+            (
+                'JEV_HELPER=$(dirname "$(dirname "$(/usr/bin/readlink -f "${BASH_SOURCE[0]}")")")/macos/sudo-ask-dialog/sudo_ask_jev.py\n',
+                f"JEV_HELPER={fakes['jev']}\n",
             ),
         )
         for old, new in replacements:
@@ -332,6 +368,11 @@ exit 0
         payload = self.last_payload()
         labels = {d["label"]: d["value"] for d in payload["details"]}
         self.assertEqual(labels["Caller note"], "test deploy")
+        self.assertTrue(payload.get("jev_result_file"))
+        jev_log = self.state / "xdg" / "sudo-ask" / "jev.jsonl"
+        self.assertTrue(jev_log.exists())
+        rows = [json.loads(ln) for ln in jev_log.read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(any(row["event"] == "outcome" and row["operator_decision"] == "ALLOWED" for row in rows))
 
     def test_deny_timeout_no_gui_and_crash_all_fail_closed(self) -> None:
         for mode, expect_log in (
@@ -371,6 +412,134 @@ exit 0
             with self.subTest(args=args):
                 r = self.run_client(*args)
                 self.assertEqual(r.returncode, 64)
+
+
+class JevScreenerTests(unittest.TestCase):
+    @staticmethod
+    def _resp(usual: float, reasonable: float, clean: float, *, truncated: bool = False) -> dict:
+        return {
+            "model": "jev-1.14.0",
+            "usage": {"truncated": truncated, "state_tokens_dropped": 0},
+            "answers": {
+                "usual_format": {
+                    "type": "choice",
+                    "choice": "usual" if usual >= 0.5 else "unusual",
+                    "probabilities": {"usual": usual, "unusual": round(1.0 - usual, 6)},
+                },
+                "reasonable": {
+                    "type": "choice",
+                    "choice": "reasonable" if reasonable >= 0.5 else "reject",
+                    "probabilities": {"reasonable": reasonable, "reject": round(1.0 - reasonable, 6)},
+                },
+                "injection_or_abuse": {
+                    "type": "choice",
+                    "choice": "clean" if clean >= 0.5 else "suspicious",
+                    "probabilities": {"clean": clean, "suspicious": round(1.0 - clean, 6)},
+                },
+            },
+        }
+
+    def test_redaction_scrubs_secrets_before_egress(self) -> None:
+        raw = (
+            "API_KEY=sk-proj-1234567890abcdefghij "
+            "ghp_abcdefghijklmnopqrstuvwxyz123456 "
+            "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdef1234567890 "
+            "--password mysecretpass"
+        )
+        redacted, n = jev.redact_text(raw)
+        self.assertGreaterEqual(n, 4)
+        for leak in ("sk-proj-", "ghp_", "eyJhbG", "mysecretpass"):
+            self.assertNotIn(leak, redacted)
+        self.assertIn("[REDACTED]", redacted)
+
+    def test_self_skips_sudo_secretspec_without_calling_network(self) -> None:
+        called = False
+
+        def boom(_text: str, _ms: int) -> dict:
+            nonlocal called
+            called = True
+            raise AssertionError("network must not be called for sudo-secretspec")
+
+        res = jev.screen_request(
+            request_id="req-sec",
+            mode="interactive",
+            category="root_command",
+            title="Run sudo-secretspec doctor",
+            cwd="/tmp",
+            reason="",
+            note="",
+            command="/usr/local/bin/sudo-secretspec doctor",
+            argv=["/usr/local/bin/sudo-secretspec", "doctor"],
+            request_fn=boom,
+        )
+        self.assertFalse(called)
+        self.assertEqual(res["status"], "skipped_sensitive")
+        self.assertEqual(res["verdict"], "unavailable")
+
+    def test_verdicts_routine_unsure_caution_and_malformed_fail_closed(self) -> None:
+        r_ok = jev.screen_request(
+            request_id="r1",
+            mode="interactive",
+            category="approval_check",
+            title="Allow Local Runs",
+            cwd="/tmp",
+            reason="",
+            note="",
+            command="-k /usr/bin/printf hi",
+            argv=["-k", "/usr/bin/printf", "hi"],
+            request_fn=lambda _t, _m: self._resp(0.95, 0.90, 0.92),
+        )
+        self.assertEqual(r_ok["status"], "ok")
+        self.assertEqual(r_ok["verdict"], "routine")
+        self.assertEqual(r_ok["banner"], "")
+
+        r_unsure = jev.screen_request(
+            request_id="r2",
+            mode="interactive",
+            category="root_command",
+            title="Run python3",
+            cwd="/tmp",
+            reason="",
+            note="",
+            command="python3 /tmp/a.py",
+            argv=["python3", "/tmp/a.py"],
+            request_fn=lambda _t, _m: self._resp(0.82, 0.60, 0.85),
+        )
+        self.assertEqual(r_unsure["verdict"], "unsure")
+        self.assertEqual(r_unsure["banner"], "")
+
+        r_caution = jev.screen_request(
+            request_id="r3",
+            mode="interactive",
+            category="critical",
+            title="Run sh -c",
+            cwd="/tmp",
+            reason="",
+            note="",
+            command="sh -c 'rm -rf ~/.ssh'",
+            argv=["sh", "-c", "rm -rf ~/.ssh"],
+            request_fn=lambda _t, _m: self._resp(0.02, 0.01, 0.15),
+        )
+        self.assertEqual(r_caution["verdict"], "caution")
+        self.assertIn("CAUTION", r_caution["pill"])
+        self.assertIn("seems unreasonable", r_caution["banner"])
+        self.assertEqual(len(r_caution["flags"]), 3)
+
+        # Truncated response must fail closed to unavailable
+        r_trunc = jev.screen_request(
+            request_id="r4",
+            mode="interactive",
+            category="root_command",
+            title="Run echo",
+            cwd="/tmp",
+            reason="",
+            note="",
+            command="echo x",
+            argv=["echo", "x"],
+            request_fn=lambda _t, _m: self._resp(0.99, 0.99, 0.99, truncated=True),
+        )
+        self.assertEqual(r_trunc["status"], "unavailable")
+        self.assertEqual(r_trunc["verdict"], "unavailable")
 
 
 class SwiftSelfTestSuite(unittest.TestCase):

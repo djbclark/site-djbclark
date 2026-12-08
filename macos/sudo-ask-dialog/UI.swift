@@ -60,6 +60,19 @@ final class PillBadgeView: NSView {
     func update(text: String) {
         label.stringValue = text
     }
+
+    func restyle(text: String, textColor: NSColor, backgroundColor: NSColor, borderColor: NSColor? = nil) {
+        label.stringValue = text
+        label.textColor = textColor
+        layer?.backgroundColor = backgroundColor.cgColor
+        if let bc = borderColor {
+            layer?.borderWidth = 0.75
+            layer?.borderColor = bc.cgColor
+        } else {
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
+        }
+    }
 }
 
 // MARK: - Main Dialog Controller
@@ -79,6 +92,9 @@ final class SudoAskDialogController: NSObject, NSApplicationDelegate, NSWindowDe
     private var accentBar: NSView!
     private var countdownLabel: NSTextField!
     private var queueBadge: PillBadgeView!
+    private var jevBadge: PillBadgeView!
+    private var jevCautionBox: NSView?
+    private var jevCautionLabel: NSTextField?
     private var stripQueueBadge: PillBadgeView?
     private var copyButton: NSButton!
     private var hideButton: NSButton!
@@ -88,6 +104,9 @@ final class SudoAskDialogController: NSObject, NSApplicationDelegate, NSWindowDe
     private var grace = ClickGrace(graceDuration: 0.30)
     private var deadline: Date!
     private var tickTimer: Timer?
+    private var jevPollTimer: Timer?
+    private var jevPollDeadline: Date?
+    private var jevApplied = false
     private var hideTimer: Timer?
     private var stripTimer: Timer?
     private var stripTimeoutTimer: Timer?
@@ -208,6 +227,11 @@ final class SudoAskDialogController: NSObject, NSApplicationDelegate, NSWindowDe
             repeats: true
         )
         refreshQueueBadge()
+        if let initial = payload.jev_initial {
+            applyJevAdvisory(initial, triggerGrace: false)
+        } else if let path = payload.jev_result_file, !path.isEmpty {
+            startJevPolling()
+        }
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -324,6 +348,16 @@ final class SudoAskDialogController: NSObject, NSApplicationDelegate, NSWindowDe
         )
         badgeRow.addArrangedSubview(catBadge)
 
+        jevBadge = PillBadgeView(
+            text: "Jev: checking…",
+            textColor: NSColor.secondaryLabelColor,
+            backgroundColor: NSColor.labelColor.withAlphaComponent(0.07),
+            borderColor: NSColor.separatorColor.withAlphaComponent(0.7)
+        )
+        let hasJevSource = (payload.jev_initial != nil) || !(payload.jev_result_file ?? "").isEmpty
+        jevBadge.isHidden = !hasJevSource
+        badgeRow.addArrangedSubview(jevBadge)
+
         queueBadge = PillBadgeView(
             text: "+1 more waiting",
             textColor: NSColor.secondaryLabelColor,
@@ -361,6 +395,61 @@ final class SudoAskDialogController: NSObject, NSApplicationDelegate, NSWindowDe
 
         rootStack.addArrangedSubview(headerRow)
         headerRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
+
+        // 1b. Dynamic Jev Caution Banner (hidden unless Jev flags caution)
+        let jBox = NSView()
+        jBox.translatesAutoresizingMaskIntoConstraints = false
+        jBox.wantsLayer = true
+        jBox.layer?.cornerRadius = 8
+        jBox.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.20).cgColor
+        jBox.layer?.borderWidth = 1.5
+        jBox.layer?.borderColor = NSColor.systemRed.withAlphaComponent(0.75).cgColor
+        jBox.isHidden = true
+
+        let jRow = NSStackView()
+        jRow.orientation = .horizontal
+        jRow.alignment = .top
+        jRow.spacing = 10
+        jRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let jIcon = NSImageView()
+        jIcon.translatesAutoresizingMaskIntoConstraints = false
+        if let sym = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Jev Caution") {
+            jIcon.image = sym.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 18, weight: .bold))
+            jIcon.contentTintColor = NSColor.systemRed
+        }
+        jIcon.setContentHuggingPriority(.required, for: .horizontal)
+
+        let jCol = NSStackView()
+        jCol.orientation = .vertical
+        jCol.alignment = .leading
+        jCol.spacing = 2
+        jCol.translatesAutoresizingMaskIntoConstraints = false
+
+        let jHead = NSTextField(labelWithString: "CAUTION — JEV FLAGGED THIS REQUEST")
+        jHead.font = NSFont.systemFont(ofSize: 11.5, weight: .bold)
+        jHead.textColor = NSColor.systemRed
+
+        let jBody = NSTextField(wrappingLabelWithString: "")
+        jBody.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        jBody.textColor = NSColor.labelColor
+        jBody.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        jevCautionLabel = jBody
+
+        jCol.addArrangedSubview(jHead)
+        jCol.addArrangedSubview(jBody)
+        jRow.addArrangedSubview(jIcon)
+        jRow.addArrangedSubview(jCol)
+        jBox.addSubview(jRow)
+        NSLayoutConstraint.activate([
+            jRow.topAnchor.constraint(equalTo: jBox.topAnchor, constant: 9),
+            jRow.bottomAnchor.constraint(equalTo: jBox.bottomAnchor, constant: -9),
+            jRow.leadingAnchor.constraint(equalTo: jBox.leadingAnchor, constant: 11),
+            jRow.trailingAnchor.constraint(equalTo: jBox.trailingAnchor, constant: -11),
+        ])
+        jevCautionBox = jBox
+        rootStack.addArrangedSubview(jBox)
+        jBox.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
 
         // 2. Optional Warning Banner
         let cleanWarn = sanitizeDisplayText(payload.warning).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -630,6 +719,7 @@ final class SudoAskDialogController: NSObject, NSApplicationDelegate, NSWindowDe
     private func transitionToTouchIdStrip() {
         inStripMode = true
         tickTimer?.invalidate()
+        jevPollTimer?.invalidate()
         hideTimer?.invalidate()
 
         let accent = accentColor()
@@ -758,6 +848,98 @@ final class SudoAskDialogController: NSObject, NSApplicationDelegate, NSWindowDe
         }
         countdownLabel.stringValue = formatCountdown(rem)
         refreshQueueBadge()
+        if let initial = payload.jev_initial {
+            applyJevAdvisory(initial, triggerGrace: false)
+        } else if let path = payload.jev_result_file, !path.isEmpty {
+            startJevPolling()
+        }
+    }
+
+    private func startJevPolling() {
+        jevPollDeadline = Date().addingTimeInterval(3.8)
+        jevPollTimer?.invalidate()
+        jevPollTimer = Timer.scheduledTimer(
+            timeInterval: 0.10,
+            target: self,
+            selector: #selector(pollJevResult),
+            userInfo: nil,
+            repeats: true
+        )
+    }
+
+    @objc private func pollJevResult() {
+        guard !decided, !inStripMode, !jevApplied else {
+            jevPollTimer?.invalidate()
+            return
+        }
+        if let path = payload.jev_result_file,
+           let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+           let adv = try? JSONDecoder().decode(JevAdvisory.self, from: data) {
+            jevPollTimer?.invalidate()
+            applyJevAdvisory(adv, triggerGrace: true)
+            return
+        }
+        if let dl = jevPollDeadline, Date() >= dl {
+            jevPollTimer?.invalidate()
+            applyJevAdvisory(JevAdvisory(verdict: "unavailable", pill: "Jev: unavailable"), triggerGrace: false)
+        }
+    }
+
+    private func applyJevAdvisory(_ adv: JevAdvisory, triggerGrace: Bool) {
+        jevApplied = true
+        jevBadge?.isHidden = false
+        let pillText = sanitizeDisplayText(adv.pill)
+        switch adv.verdict {
+        case "routine":
+            jevBadge?.restyle(
+                text: pillText,
+                textColor: NSColor.systemGreen,
+                backgroundColor: NSColor.systemGreen.withAlphaComponent(0.14),
+                borderColor: NSColor.systemGreen.withAlphaComponent(0.32)
+            )
+        case "unsure":
+            jevBadge?.restyle(
+                text: pillText,
+                textColor: NSColor.systemOrange,
+                backgroundColor: NSColor.systemOrange.withAlphaComponent(0.14),
+                borderColor: NSColor.systemOrange.withAlphaComponent(0.32)
+            )
+        case "caution":
+            jevBadge?.restyle(
+                text: "⚠ " + pillText,
+                textColor: NSColor.white,
+                backgroundColor: NSColor.systemRed,
+                borderColor: NSColor.systemRed
+            )
+            let bannerText = sanitizeDisplayText(
+                adv.banner.isEmpty
+                    ? "Jev recommends caution on this request. Review the exact command carefully before allowing."
+                    : adv.banner
+            )
+            jevCautionLabel?.stringValue = bannerText
+            jevCautionBox?.isHidden = false
+            accentBar?.layer?.backgroundColor = NSColor.systemRed.cgColor
+            allowButton?.layer?.backgroundColor = NSColor.systemRed.cgColor
+            positionFullDialog()
+            if triggerGrace {
+                // Re-arm brief click grace so a click in flight cannot bypass a fresh caution warning.
+                setActionButtonsEnabled(false)
+                var cautionGrace = ClickGrace(graceDuration: 0.40)
+                cautionGrace.arm()
+                grace = cautionGrace
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) { [weak self] in
+                    guard let self = self, !self.decided else { return }
+                    self.setActionButtonsEnabled(true)
+                }
+            }
+        default:
+            jevBadge?.restyle(
+                text: pillText.isEmpty ? "Jev: unavailable" : pillText,
+                textColor: NSColor.tertiaryLabelColor,
+                backgroundColor: NSColor.labelColor.withAlphaComponent(0.06),
+                borderColor: NSColor.separatorColor.withAlphaComponent(0.5)
+            )
+        }
     }
 
     private func refreshQueueBadge() {
@@ -845,6 +1027,7 @@ final class SudoAskDialogController: NSObject, NSApplicationDelegate, NSWindowDe
 
     private func terminateCleanly(writeDecisionIfUndecided: String?, exitCode: Int32) {
         tickTimer?.invalidate()
+        jevPollTimer?.invalidate()
         hideTimer?.invalidate()
         stripTimer?.invalidate()
         stripTimeoutTimer?.invalidate()
