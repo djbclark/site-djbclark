@@ -6,6 +6,9 @@ paseo_desktop_cli: /opt/homebrew/bin/paseo
 paseo_desktop_tailnet_hostname: bigmac.greyhound-sidemirror.ts.net
 paseo_desktop_app: /Applications/Paseo.app
 paseo_desktop_label: com.djbclark.paseo-desktop
+paseo_desktop_environment:
+  # Explicit side-chat output language; inherited by Paseo.app and its managed daemon.
+  PASEO_SIDECHAT_LANGUAGE: en
 paseo_desktop_plist_path: "{{ ansible_facts.user_dir }}/Library/LaunchAgents/{{ paseo_desktop_label }}.plist"
 paseo_desktop_port: 7263
 # Tailnet HTTPS port of `tailscale serve` (registry/ports.yml tailscale_serve_port). Never funnel.

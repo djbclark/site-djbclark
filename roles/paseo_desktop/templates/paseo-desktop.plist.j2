@@ -13,6 +13,12 @@
     <string>-a</string>
     <string>{{ paseo_desktop_app }}</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+  {% for key, value in paseo_desktop_environment | default({}) | dictsort %}
+    <key>{{ key | e }}</key><string>{{ value | e }}</string>
+  {% endfor %}
+  </dict>
   <key>RunAtLoad</key><true/>
 </dict>
 </plist>
