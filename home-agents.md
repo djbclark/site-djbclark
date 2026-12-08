@@ -44,6 +44,7 @@ Keep both in step, unasked. Condense without losing rules, `memory/*.md` pointer
 37. Heavy jobs/builds/full tests: CI first, forks/scratch too (public: GitHub; private Linux: Forgejo/Hyades); read CI log, no local-first `cargo build`/`make`. Local macOS: `bgrun`, per memory file. No macOS PR leg unless asked (`forgejo-ci` #6; [[feedback_macos_ci_on_request_only]]). Pre-PR: install deps, run focused changed-file suite locally (`load-watch ci decide DIR local WHY`, then `bgrun`); CI adds, never substitutes; CI-first (`bgrun` exit 3) only for huge installs/full builds ([[feedback_install_deps_validate_before_pr]]).
 38. Changed third-party source? Dupe-search issues/PRs, tidy, `frontier` if useful, file upstream issue/PR ([[feedback_upstream_local_changes]]).
 43. OSS gaps/bugs too: always file. Search issues/PRs/discussions; file per CONTRIBUTING (Paseo: features=Discussions, bugs=issues); join existing thread, never stay silent; closed old issue is no excuse (item 38's file).
+47. Fork builds: always dogfood our own fixes — include all our waiting upstream PRs and fixed posted issues (`config/fork-picks.toml`, `ade-fork-picks`) unless explicitly held/dropped ([[feedback_fork_builds_dogfood_own_prs_and_fixes]]).
 41. New GitHub repos: `frdminc`; changed public `djbclark/*` move there, private stay `djbclark`/Forgejo ([[project_frdminc_org_move]]).
 
 ## Other agents, delegation
