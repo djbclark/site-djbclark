@@ -34,6 +34,8 @@ site_agents_system_state_plist: >-
 site_agents_hibernate_label: "com.{{ site_ns }}.hibernate-disk-check"
 site_agents_hibernate_script: "{{ site_agents_bin_dir }}/hibernate-disk-check"
 site_agents_hibernate_threshold_gb: 25
+site_agents_diskfree_auto_threshold_gb: 15
+site_agents_diskfree_auto_cooldown_secs: 21600
 site_agents_hibernate_plist: >-
   {{ site_agents_launchagents_dir }}/{{ site_agents_hibernate_label }}.plist
 site_agents_hibernate_log: "{{ site_agents_state_dir }}/hibernate-disk-check.log"

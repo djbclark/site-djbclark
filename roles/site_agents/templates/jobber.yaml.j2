@@ -94,10 +94,12 @@ jobs:
   # times a day to catch a window with the browser quit. Silent on success.
   # Weekly: re-apply APFS compression to the pnpm store, uv cache and Android SDK
   # (new files land uncompressed). Skips any cache whose tooling is running.
+  # Continue, not Backoff (2026-12-08): a transient unreadable/vanishing entry
+  # in cold transcript dirs must not park weekly compression in Backoff.
   apfs-compress:
     cmd: {{ site_agents_apfs_compress_script }}
     time: 0 30 4 * * 0
-    onError: Backoff
+    onError: Continue
     notifyOnError: [*programSink]
     notifyOnFailure: [*programSink, *filesystemSink]
     mode: "0755"
