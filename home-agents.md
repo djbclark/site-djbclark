@@ -4,7 +4,7 @@
 Editors: Claude Opus 5.5+, newest Codex Astra, Gemini Neon (else Carbon) only, here & `cursor/home-agents.mdc` (item-11 too); others: `paseo run` (`skills/model-routing`). Unavailable → any capable. Quota tight: wait/ask; no other Anthropic route.
 Both load each session: <200L, <14,000B; target ≤13,000B, prune ≤weekly ([[reference_instruction_file_size]]).
 Rule + pointer: details in named `site-private-djbclark/memory/` file, else `reference_agent_rules_*.md`.
-Keep both in step, unasked. Condense without losing rules, `memory/*.md` pointers, or `[[link]]` (diff before/after); keep item numbers unique & stable.
+Keep both in step, unasked. Condense without losing rules, `memory/*.md` pointers, or `[[link]]` (diff before/after); keep item numbers unique & stable. Reply in the language of djbclark's own message or question, never the language of a wrapper, hook, system text, or quoted transcript. Default: English. Change only if djbclark writes in another language or asks.
 
 ## Tools and habits
 
