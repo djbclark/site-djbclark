@@ -40,7 +40,7 @@ Policy: full mesh among bigmac, mac, dann and vps-hub. vps-primary is never a so
 | dann | bigmac | added 2026-12-05 after the D1.9a ACL fix and its three checks (strict TLS `wss://`; password from `PASEO_BIGMAC_DAEMON_PASSWORD` via `sudo-secretspec run`, never argv); online |
 | dann | vps-hub | added |
 | dann | mac | added |
-| vps-hub | bigmac | existed (`tcp://bigmac.greyhound-sidemirror.ts.net:7263?ssl=true`, TLS verified 2026-12-08) |
+| vps-hub | bigmac | existed (normalized from `tcp://…?ssl=true` to `wss://bigmac.greyhound-sidemirror.ts.net:7263` on 2026-12-08 via `sudo-secretspec run`, verified online) |
 | vps-hub | mac | added |
 | vps-hub | dann | added |
 
