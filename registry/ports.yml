@@ -179,11 +179,11 @@ hosts:
       - {port: 25467, bind: "127.0.0.1", owner: site, service: cline-native-acceptance-hub, status: planned, must_be_up: false,
          note: "2026-10-26: dedicated loopback TCP port for the Cline native-TUI acceptance Hub, claimed before any bind. Separate from the production Cline Hub on its independently verified default claim at 25463. No listener exists until the acceptance run starts it; nothing listened on 25467 when claimed (lsof, 2026-10-26)."}
 
-      # ── SuperBrain (independent local application) ────────────────────────
-      - {port: 5001,  bind: "*",         owner: unmanaged, service: superbrain-api, status: active,
-         note: "SuperBrain FastAPI service. Moved 5000 -> 5001 on 2026-09-26: macOS AirPlay Receiver (ControlCenter) owns *:5000 and *:7000, so the launchd job crash-looped 9,082 times over 31 h (EADDRINUSE) while the 8443 funnel delivered YouTube WebSub pushes to AirPlay's 403. PORT env in the plist; tailscale serve 8443/api/youtube/webhook repointed to 5001."}
-      - {port: 8443,  bind: "*",         owner: unmanaged, service: superbrain-websub-funnel, status: active,
-         note: "Dedicated Tailscale Funnel HTTPS listener for /api/youtube/webhook; must not replace the site HTTPS listener on 443. 2026-12-05 (djbclark): the /api/youtube/webhook path was removed from mac's Serve (com.djbclark.superbrain is disabled here; bigmac publishes it); 8443 on mac now carries only the MCP paths"}
+      # ── Tailscale Funnel 8443 (MCP paths; SuperBrain retired 2026-12-10) ──
+      # superbrain-api (5001): retired 2026-12-10 by operator directive
+      # (com.djbclark.superbrain booted out & disabled, ~/.superbrain-server deleted) — claim dropped.
+      - {port: 8443,  bind: "*",         owner: unmanaged, service: tailscale-mcp-funnel, status: active,
+         note: "Dedicated Tailscale Funnel HTTPS listener for MCP paths (8443/saner-mcp, 8443/claude-mcp, 8443/hermes-mcp); must not replace the site HTTPS listener on 443. Previously also served SuperBrain /api/youtube/webhook (removed from mac 2026-12-05; SuperBrain fully retired across fleet 2026-12-10)."}
 
       # ── site: existing com.djbclark.* agents (no listeners) ──────────────
       # system-state-backup, hibernate-disk-check — no ports.

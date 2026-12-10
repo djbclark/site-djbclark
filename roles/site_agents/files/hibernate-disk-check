@@ -22,6 +22,7 @@ LOAD_WATCH_BIN="${LOAD_WATCH_BIN:-$HOME/src/djbclark-ade/bin/load-watch}"
 PASEO_BIN="${PASEO_BIN:-paseo}"
 HERMES_PING_BIN="${HERMES_PING_BIN:-hermes-ping}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
+TMPDIR_MEDIA_CLEAN_BIN="${TMPDIR_MEDIA_CLEAN_BIN:-$HOME/.local/bin/tmpdir-media-clean}"
 
 get_free_gb() {
     df -g / | gawk 'NR==2 {print $4}'
@@ -72,6 +73,10 @@ run_tier1_reclaim() {
         if kiri_running="$(kiri ps -q 2>/dev/null)" && [[ -z "$kiri_running" ]]; then
             kiri storage reclaim >/dev/null 2>&1 || true
         fi
+    fi
+
+    if [[ -x "$TMPDIR_MEDIA_CLEAN_BIN" ]] || command -v "$TMPDIR_MEDIA_CLEAN_BIN" >/dev/null 2>&1; then
+        "$TMPDIR_MEDIA_CLEAN_BIN" >/dev/null 2>&1 || true
     fi
 }
 
