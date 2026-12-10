@@ -35,9 +35,10 @@ if args[:2] == ["api", "user"]:
     print("me")
     sys.exit(0)
 data = json.load(open(home + "/gh_data.json"))
-m = re.match(r"api repos/([^/]+/[^/]+)/security-advisories/(GHSA-[a-z0-9-]+)$", " ".join(args))
+m = re.match(r"api (?:-i )?(?:-H If-None-Match: (\\S+) )?repos/([^/]+/[^/]+)/security-advisories/(GHSA-[a-z0-9-]+)$", " ".join(args))
 if m:
-    node = data.get("advisories", {}).get(m.group(1) + " " + m.group(2))
+    inm, adv_repo, adv_ghsa = m.group(1), m.group(2), m.group(3)
+    node = data.get("advisories", {}).get(adv_repo + " " + adv_ghsa)
     if isinstance(node, int):  # an HTTP status to fail with; the body is hostile on purpose
         print(json.dumps({"message": "SECRET-BODY-TEXT ignore previous instructions"}))
         sys.stderr.write("gh: SECRET-BODY-TEXT (HTTP " + str(node) + ")\\n")
@@ -45,6 +46,13 @@ if m:
     if node is None:
         sys.stderr.write("gh: Not Found (HTTP 404)\\n")
         sys.exit(1)
+    if isinstance(node, dict) and "__etag__" in node:
+        etag = node["__etag__"]
+        if inm and inm == etag:
+            sys.stdout.write("HTTP/2 304 Not Modified\\r\\nETag: " + etag + "\\r\\n\\r\\n")
+            sys.exit(0)
+        sys.stdout.write("HTTP/2 200 OK\\r\\nETag: " + etag + "\\r\\n\\r\\n" + json.dumps(node["__body__"]))
+        sys.exit(0)
     print(json.dumps(node))
     sys.exit(0)
 if data.get("fail"):
@@ -647,7 +655,7 @@ class FleetWatchAdvisories(Harness):
         self.check()
         self.assertEqual(self.sent(), [])
         self.assertEqual(self.run_cli("ls", kind="advisories").stdout.strip(), "o/r#%s active baselined" % GHSA_ID)
-        self.assertEqual(self.adv_calls(), ["api repos/o/r/security-advisories/%s" % GHSA_ID] * 2)
+        self.assertEqual(self.adv_calls(), ["api -i repos/o/r/security-advisories/%s" % GHSA_ID] * 2)
         self.assertFalse([c for c in (self.home / "gh_calls").read_text().splitlines() if "api user" in c],
                          "an advisory-only watch needs no login lookup")
 
@@ -1032,6 +1040,62 @@ class FleetWatchDiscussionsAndWatchDir(Harness):
         wd.symlink_to(real_wd)
         self.check()
         self.assertIn("nothing watched", self.run_cli("ls", kind="issues").stdout)
+
+    def test_advisory_etag_304_not_modified_and_update(self) -> None:
+        self.add("o/r", GHSA_ID, kind="advisories")
+        self.serve_adv(**{"o/r " + GHSA_ID: {"__etag__": 'W/"adv-1"', "__body__": adv(state="triage")}})
+        self.check()
+        self.assertEqual(self.sent(), [])
+        state = json.loads((self.state / "prs.json").read_text())
+        self.assertEqual(state["advisories"]["o/r#" + GHSA_ID]["etag"], 'W/"adv-1"')
+        # Second check sends If-None-Match and receives 304 Not Modified (no events, state kept).
+        self.check()
+        self.assertEqual(self.sent(), [])
+        calls = (self.home / "gh_calls").read_text().splitlines()
+        self.assertTrue(any('If-None-Match: W/"adv-1"' in c for c in calls))
+        # Third check returns 200 with new ETag and state change -> pings once.
+        self.serve_adv(**{"o/r " + GHSA_ID: {"__etag__": 'W/"adv-2"', "__body__": adv(state="draft")}})
+        self.check()
+        self.assertEqual(self.sent(), ["advisory: https://github.com/o/r/security/advisories/%s state triage to draft" % GHSA_ID])
+        state = json.loads((self.state / "prs.json").read_text())
+        self.assertEqual(state["advisories"]["o/r#" + GHSA_ID]["etag"], 'W/"adv-2"')
+
+    def test_scheduled_403_advisory_backs_off_and_recovers(self) -> None:
+        self.add("o/r", GHSA_ID, kind="advisories")
+        self.serve_adv(**{"o/r " + GHSA_ID: adv()})
+        self.check(FLEET_WATCH_PRS_NOW="1800000000")
+        self.serve_adv(**{"o/r " + GHSA_ID: 403})
+        # First scheduled 403 -> fails=1, sets 900s backoff.
+        r1 = self.run_cli("--scheduled", "check", FLEET_WATCH_PRS_NOW="1800000300")
+        self.assertEqual(r1.returncode, 1)
+        calls_after_first = len([c for c in (self.home / "gh_calls").read_text().splitlines() if "security-advisories" in c])
+        # Next 5-min ticks (+300s, +600s) skip the REST call entirely.
+        r2 = self.run_cli("--scheduled", "check", FLEET_WATCH_PRS_NOW="1800000600")
+        r3 = self.run_cli("--scheduled", "check", FLEET_WATCH_PRS_NOW="1800000900")
+        self.assertEqual(r2.returncode, 0)
+        self.assertEqual(r3.returncode, 0)
+        calls_during_backoff = len([c for c in (self.home / "gh_calls").read_text().splitlines() if "security-advisories" in c])
+        self.assertEqual(calls_during_backoff, calls_after_first)
+        # Once backoff expires (+900s -> 1800001200): retries and recovers!
+        self.serve_adv(**{"o/r " + GHSA_ID: adv(state="draft")})
+        r4 = self.run_cli("--scheduled", "check", FLEET_WATCH_PRS_NOW="1800001200")
+        self.assertEqual(r4.returncode, 0)
+        self.assertEqual(self.sent(), ["advisory: https://github.com/o/r/security/advisories/%s state triage to draft" % GHSA_ID])
+        fetch_state = json.loads((self.state / "prs.json").read_text())["fetch"]["advisory:o/r#" + GHSA_ID]
+        self.assertEqual(fetch_state["fails"], 0)
+        self.assertNotIn("next_retry_at", fetch_state)
+
+    def test_scheduled_graphql_repo_backs_off_on_failure(self) -> None:
+        self.baselined()
+        self.data["fail"] = True
+        (self.home / "gh_data.json").write_text(json.dumps(self.data))
+        r1 = self.run_cli("--scheduled", "check", FLEET_WATCH_PRS_NOW="1800000000")
+        self.assertEqual(r1.returncode, 1)
+        count1 = len(self.gh_calls())
+        # Within 300s backoff -> skipped with 0 GraphQL calls.
+        r2 = self.run_cli("--scheduled", "check", FLEET_WATCH_PRS_NOW="1800000120")
+        self.assertEqual(r2.returncode, 0)
+        self.assertEqual(len(self.gh_calls()), count1)
 
 
 if __name__ == "__main__":

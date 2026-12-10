@@ -509,20 +509,42 @@ PYEOF
 
 repo() {
   # "<head sha>/<releases>" for a GitHub repo, from a cache refreshed at most every REPO_INTERVAL.
-  local r=$1 cache="$STATE_DIR/repo-${1//\//_}" now sha rels
+  # Uses a single GraphQL call (0 REST core quota) and backs off for REPO_INTERVAL on failure.
+  local r=$1 cache="$STATE_DIR/repo-${1//\//_}" err_cache now out sha rels owner name
+  err_cache="$cache.err"
   now=$(gdate +%s)
   if [[ -f "$cache" ]] && ((now - $(gstat -c %Y "$cache") < REPO_INTERVAL)); then
     cat "$cache"
     return
   fi
-  sha=$(runb "$GH_TIMEOUT" gh api "repos/$r/commits?per_page=1" --jq '.[0].sha[0:7]' 2>/dev/null)
-  rels=$(runb "$GH_TIMEOUT" gh api "repos/$r/releases?per_page=100" --jq 'length' 2>/dev/null)
-  if [[ -n "$sha" && -n "$rels" ]]; then
+  if [[ -f "$err_cache" ]] && ((now - $(gstat -c %Y "$err_cache") < REPO_INTERVAL)); then
+    if [[ -f "$cache" ]]; then
+      cat "$cache"
+    else
+      echo "unknown"
+    fi
+    return
+  fi
+  if [[ "$r" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    owner=${r%%/*}
+    name=${r#*/}
+    out=$(runb "$GH_TIMEOUT" "${FLEET_WATCH_GH:-gh}" api graphql \
+      -f owner="$owner" -f repo="$name" \
+      -f query='query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){defaultBranchRef{target{oid}} releases{totalCount}}}' \
+      --jq '(.data.repository.defaultBranchRef.target.oid // "")[0:7] + "/" + ((.data.repository.releases.totalCount // "") | tostring)' 2>/dev/null)
+    sha=${out%%/*}
+    rels=${out#*/}
+  fi
+  if [[ "$out" == */* && "$sha" =~ ^[0-9a-f]{7}$ && "$rels" =~ ^[0-9]+$ ]]; then
+    rm -f "$err_cache"
     echo "$sha/$rels" | gtee "$cache"
-  elif [[ -f "$cache" ]]; then
-    cat "$cache"
   else
-    echo "unknown"
+    touch "$err_cache" 2>/dev/null || true
+    if [[ -f "$cache" ]]; then
+      cat "$cache"
+    else
+      echo "unknown"
+    fi
   fi
 }
 
