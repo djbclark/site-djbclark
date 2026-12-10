@@ -6,10 +6,8 @@ more, each in its own worktree) and desktop, web, Android/iOS and CLI clients co
 2026-10-18 at djbclark's request on every machine of the fleet. Decisions (djbclark, 2026-10-18):
 
 1. One daemon per host, all on port **7263** (upstream default 6767), bound to loopback and published on the
-   tailnet with `tailscale serve --https=7263`. Never `tailscale funnel`, never a public port.
-   On the Mac only, tailnet HTTPS **3333** is an alias of 7263 (djbclark, 2026-11-21): a second
-   `tailscale serve --https=3333` front for the same loopback daemon; 7263 stays so no client breaks.
-2. **The Paseo relay is disabled.** Remote clients connecting to Big Mac on either HTTPS port
+   tailnet with `tailscale serve --https=7263`. Never `tailscale funnel`, never a public port (the former `:3333` alias on `bigmac` was retired 2026-12-10).
+2. **The Paseo relay is disabled.** Remote clients connecting to Big Mac on HTTPS port 7263
    must use the daemon password. See the
    [November 28 authentication amendment](#d19a-amendment--danndclarkus-wake-route--daemon-password-operator-ruling-2026-11-28).
 3. Linux builds happen in Forgejo CI, never on a host: [forgejo.mit.edu/djbclark/paseo-nix](https://forgejo.mit.edu/djbclark/paseo-nix)
@@ -21,7 +19,7 @@ more, each in its own worktree) and desktop, web, Android/iOS and CLI clients co
 
 | Host | Daemon | Runs as | URL (tailnet only) | Config |
 | --- | --- | --- | --- | --- |
-| bigmac | Paseo.app (`brew install --cask paseo`) starts and owns it; LaunchAgent `com.djbclark.paseo-desktop` opens the app hidden at login and `keepRunningAfterQuit` keeps the daemon up after quitting (djbclark, 2026-10-18) | djbclark | https://bigmac.greyhound-sidemirror.ts.net:7263 and (alias, same daemon) https://bigmac.greyhound-sidemirror.ts.net:3333 | `roles/paseo_desktop` (`just paseo-desktop-apply`; `just paseo-desktop-check` first): `~/.paseo/config.json` keys, one serve per `paseo_desktop_serve_ports` entry (7263, 3333) and the LaunchAgent |
+| bigmac | Paseo.app (`brew install --cask paseo`) starts and owns it; LaunchAgent `com.djbclark.paseo-desktop` opens the app hidden at login and `keepRunningAfterQuit` keeps the daemon up after quitting (djbclark, 2026-10-18) | djbclark | https://bigmac.greyhound-sidemirror.ts.net:7263 | `roles/paseo_desktop` (`just paseo-desktop-apply`; `just paseo-desktop-check` first): `~/.paseo/config.json` keys, one serve per `paseo_desktop_serve_ports` entry (7263) and the LaunchAgent |
 | mac | Paseo.app (desktop-managed daemon) | djbclark | https://mac.greyhound-sidemirror.ts.net:7263 | Other Mac, full-mesh peer of bigmac/vps-hub/dann (`docs/relay/PASEO-DAEMONS.md`) |
 | vps-hub | `services.paseo` (systemd `paseo.service`) | djbclark, with host-local logins in `/home/djbclark` and state in `/home/djbclark/.paseo` | https://vps-hub.greyhound-sidemirror.ts.net:7263 | `nixos/vps-hub/configuration.nix`; Paseo and its agents run in `agents.slice` (MemoryMax 3G) |
 | dann | `services.paseo` (NixOS x86_64) | dann, state in `/home/dann/.paseo` | https://dann.greyhound-sidemirror.ts.net:7263 | Keeper VPS (`dann.dclark.us`), full-mesh peer (`docs/relay/PASEO-DAEMONS.md`) |
@@ -33,9 +31,7 @@ NATS coordination. Keep the [old host runbook](agents-vps-primary.md) for histor
 Clients: the Mac app adds the other two as hosts (Settings, Add host, Direct connection, `<name>.greyhound-sidemirror.ts.net`,
 port 7263, SSL on); the Android app on the stayturgid phones the same way over Tailscale; any tailnet browser
 opens the URLs above (the bundled web UI); the CLI takes `--host wss://<name>.greyhound-sidemirror.ts.net:7263` (the bare `<name>…:7263` form fails with HTTP 400; checked 2026-10-30)
-(the local daemon needs no `--host`). For the Mac, `:3333` works anywhere `:7263` does (same daemon, same
-`daemon.hostnames` entry; `--host wss://bigmac.greyhound-sidemirror.ts.net:3333`). Remove the alias with
-`tailscale serve --https=3333 off` and drop 3333 from `paseo_desktop_serve_ports`.
+(the local daemon needs no `--host`).
 
 Status 2026-10-18: all three daemons answer `/api/health` and the web UI over the tailnet (vps-primary at
 site-djbclark f919386, get.sipb.cloud at image `ci-eb12788`, Mac app 0.11.4). Android `sh.paseo` 0.11.4 (stayturgid
@@ -43,22 +39,22 @@ site-djbclark f919386, get.sipb.cloud at image `ci-eb12788`, Mac app 0.11.4). An
 next `deploy-apks`. t2e has all three hosts. On s24 the app ignores taps (finger and adb alike, even
 after `pm clear`); djbclark will debug it later.
 
-## Who may reach the Mac's daemon (Tailscale grant, 2026-11-21)
+## Who may reach the Mac's daemon (Tailscale grant, 2026-11-21; port 3333 retired 2026-12-10)
 
-A Tailscale grant restricts network access to Big Mac on TCP ports `3333` and `7263`. Remote clients
+A Tailscale grant restricts network access to Big Mac on TCP port `7263` (the former `:3333` alias was retired 2026-12-10). Remote clients
 also need the daemon password described in the
 [November 28 authentication amendment](#d19a-amendment--danndclarkus-wake-route--daemon-password-operator-ruling-2026-11-28).
 The former single grant `* -> * ip *` was split three ways, keeping all other access as it was:
 
-1. `* -> *` on every TCP port except 3333 and 7263, plus all UDP and ICMP (grant `ip: "*"` means TCP, UDP and ICMP).
-2. `* -> ipset:all-but-bigmac` on tcp 7263 and 3333: the other Paseo daemons (vps-hub; get is retired) stay reachable.
+1. `* -> *` on every TCP port except 7263, plus all UDP and ICMP (grant `ip: "*"` means TCP, UDP and ICMP).
+2. `* -> ipset:all-but-bigmac` on tcp 7263: the other Paseo daemons (vps-hub, mac, dann; get is retired) stay reachable.
    The vps-hub daemon is at `https://vps-hub.greyhound-sidemirror.ts.net:7263`.
    The ipset lists the tailnet ranges and the approved subnet and app-connector routes, minus bigmac;
    **add any newly approved subnet route to it.**
-3. `ipset:paseo-bigmac-clients -> ipset:bigmac` on tcp 7263 and 3333: bigmac itself, the other Mac `mac`
+3. `ipset:paseo-bigmac-clients -> ipset:bigmac` on tcp 7263: bigmac itself, the other Mac `mac`
    (admitted 2026-12-05), `defeat`, the Paseo Android phones (s24, t2e, hd8, p7a, m11), the operator's Windows PC
    and `dann` (keeper wake route), IPv4 and IPv6. vps-hub is also in this set on IPv4 and IPv6. vps-primary
-   is not in it and is denied on both ports (D1.9a check 3, verified 2026-12-05 after the ACL fix).
+   is not in it and is denied on port 7263 (D1.9a check 3, verified 2026-12-05 after the ACL fix).
    **A new client device of this daemon needs its two addresses added here.**
    If bigmac's Tailscale addresses change again, update both `ipset:bigmac` and
    `ipset:paseo-bigmac-clients`. D1.9a daemon password authentication still applies.
@@ -67,6 +63,7 @@ The policy carries `tests` (allowed phones accept, vps-primary and another user'
 paths still accept), so the admin API rejects an edit that breaks them. The policy before and after, with
 their ETags, are in site-private `tailscale/2026-11-21/` (they name other people's devices, so never here).
 The vps-hub change and its ETags are in site-private `tailscale/2026-12-03/`.
+The 2026-12-10 port 3333 retirement policy snapshot and ETags are in site-private `tailscale/2026-12-10/`.
 
 Roll back (restores the former `* -> *` policy; the token stays out of argv):
 
@@ -101,13 +98,13 @@ once **both** controls are active:
      2026-11-28 it is not yet a tailnet peer).
    - Copy the latest policy in `site-private-djbclark/tailscale/`, add `dann`'s Tailscale IPv4 and IPv6
      addresses to `hosts` and `ipset:paseo-bigmac-clients`, and add a `tests` entry asserting `dann` accepts
-     `bigmac:7263` while `vps-primary` STILL denies `bigmac:7263` and `bigmac:3333`.
+     `bigmac:7263` while `vps-primary` STILL denies `bigmac:7263`.
    - Validate via `/acl/validate` first, then apply `/acl` (saving before/after policies and ETags in
      `site-private-djbclark/tailscale/`).
 3. **Required 3-part verification gate before enabling unattended keeper wakes:**
    1. From `dann.dclark.us` **with** the daemon password: `paseo --host wss://bigmac.greyhound-sidemirror.ts.net:7263 ls --json` succeeds with strict TLS certificate + hostname verification.
    2. From `dann.dclark.us` **without** the daemon password (or with an invalid password): Paseo RPC returns HTTP 401 / auth refusal.
-   3. From `vps-primary` (transport/connection-only probe, holding no Mac credential and issuing no Paseo RPC): TCP connection to `bigmac:7263` and `bigmac:3333` is denied at the Tailscale ACL layer.
+   3. From `vps-primary` (transport/connection-only probe, holding no Mac credential and issuing no Paseo RPC): TCP connection to `bigmac:7263` is denied at the Tailscale ACL layer.
 
 ## Skills
 
