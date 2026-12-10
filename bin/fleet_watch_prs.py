@@ -31,12 +31,14 @@ count. The first time an item is seen is a silent baseline. Pings never carry ti
 summaries, descriptions or comment text: third-party text stays out of Hermes (F-CRIT-1, the
 paused upstream watcher), and a private advisory's text never leaves GitHub.
 
-Advisories are fetched with REST `GET repos/OWNER/REPO/security-advisories/GHSA` (one call per
-advisory per run; a private one needs access to it, a 403/404 is a fetch failure like any
-other). The API exposes no advisory comment thread, only an undocumented integer `comments`
-count (tracked when present), so "updated" means: look at the advisory page. The advisory URL
-is built, never taken from the response, and the GHSA id is checked against the GitHub format
-before any URL is built.
+Advisories are fetched with REST `GET repos/OWNER/REPO/security-advisories/GHSA` using conditional
+`ETag`/`If-None-Match` (`304 Not Modified` costs no REST quota; a private advisory needs access to it,
+and a 403/404 is a fetch failure like any other). In `--scheduled` mode, fetch failures record
+exponential retry backoff (`5m` to `6h` for transient errors; `15m` to `6h` for HTTP 403/404/429) so
+broken items do not hammer GitHub every 5 minutes (extending the time to the 6th-failure alert).
+The API exposes no advisory comment thread, only an undocumented integer `comments` count (tracked
+when present), so "updated" means: look at the advisory page. The advisory URL is built, never taken
+from the response, and the GHSA id is checked against the GitHub format before any URL is built.
 
 Environment: FLEET_WATCH_GH (gh binary), FLEET_WATCH_GH_TIMEOUT, FLEET_WATCH_PRS_SELF
 (our login, else `gh api user`), HERMES_BIN / HERMES_PING_TARGET (as fleet-watch's notify()
@@ -709,33 +711,36 @@ class Watcher:
                 failed = '%s: %s' % (type(error).__name__, error if isinstance(error, ValueError) else '')
             errors += self.account(state, fetch_key, failed, 'advisory', '%s %s' % (repo, ghsa))
             if failed is None:
-                if new_etag and not self.dry:
-                    entry['etag'] = new_etag
                 if snap is not None:
-                    self.one_advisory(entry, repo, ghsa, snap)
+                    if self.one_advisory(entry, repo, ghsa, snap) and new_etag and not self.dry:
+                        entry['etag'] = new_etag
                 else:
+                    if new_etag and not self.dry:
+                        entry['etag'] = new_etag
                     self.info('https://github.com/%s/security/advisories/%s no news (304)' % (repo, ghsa), 'advisories')
         self.save(state)
         return 1 if errors else 0
 
     def deliver(self, kind, url, entry, events, delta, apply, note=''):
-        """Baseline silently, or ping the events and advance the entry only after the ping succeeds."""
+        """Baseline silently, or ping the events and advance the entry only after the ping succeeds.
+        Returns True if state was applied (or no ping was needed), False if the ping failed."""
         if events is None:
             self.info('%s baseline recorded%s (silent)' % (url, note), kind)
             if not self.dry:
                 apply(entry, delta)
-            return
+            return True
         if not events:
             self.info('%s no news' % url, kind)
             if not self.dry:
                 apply(entry, delta)
-            return
+            return True
         message = ('%s: %s %s' % (LABEL[kind], url, '; '.join(events)))[:400]
         if self.ping(message):
             if not self.dry:
                 apply(entry, delta)
-        else:
-            print('%s: ping failed for %s; will retry next run' % (LABEL[kind], url), file=sys.stderr)
+            return True
+        print('%s: ping failed for %s; will retry next run' % (LABEL[kind], url), file=sys.stderr)
+        return False
 
     def one(self, state, repo, number, pr, me):
         entry = state['prs']['%s#%d' % (repo, number)]
@@ -762,7 +767,7 @@ class Watcher:
         url = 'https://github.com/%s/security/advisories/%s' % (repo, ghsa)
         events, delta = self.examine_advisory(entry, snap)
         note = ', already ' + snap['state'] if self.advisory_done(snap) else ''
-        self.deliver('advisories', url, entry, events, delta, self.apply_advisory, note)
+        return self.deliver('advisories', url, entry, events, delta, self.apply_advisory, note)
 
     # ---- add-time kind check ------------------------------------------
     def verify_kind(self, repo, numbers, want):

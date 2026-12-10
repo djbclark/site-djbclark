@@ -1063,6 +1063,27 @@ class FleetWatchDiscussionsAndWatchDir(Harness):
         # Verify 304 never caused a fetch failure entry or alert.
         self.assertEqual(state["fetch"]["advisory:o/r#" + GHSA_ID]["fails"], 0)
 
+    def test_advisory_failed_ping_does_not_advance_etag_and_retries(self) -> None:
+        self.add("o/r", GHSA_ID, kind="advisories")
+        self.serve_adv(**{"o/r " + GHSA_ID: {"__etag__": 'W/"adv-1"', "__body__": adv(state="triage")}})
+        self.check()
+        self.assertEqual(json.loads((self.state / "prs.json").read_text())["advisories"]["o/r#" + GHSA_ID]["etag"], 'W/"adv-1"')
+        # State changes with new ETag adv-2, but hermes-ping fails -> must NOT advance etag to adv-2!
+        self.serve_adv(**{"o/r " + GHSA_ID: {"__etag__": 'W/"adv-2"', "__body__": adv(state="published", published="2026-11-21T00:00:00Z")}})
+        (self.home / "ping_rc").write_text("1")
+        self.check()
+        self.assertEqual(self.sent(), [])
+        state_after_fail = json.loads((self.state / "prs.json").read_text())["advisories"]["o/r#" + GHSA_ID]
+        self.assertEqual(state_after_fail["etag"], 'W/"adv-1"')
+        self.assertTrue(state_after_fail["active"])
+        # Next run sends old ETag adv-1 -> gets 200 (not 304!) -> retries ping and succeeds!
+        (self.home / "ping_rc").write_text("0")
+        self.check()
+        self.assertEqual(self.sent(), ["advisory: https://github.com/o/r/security/advisories/%s published" % GHSA_ID])
+        state_after_ok = json.loads((self.state / "prs.json").read_text())["advisories"]["o/r#" + GHSA_ID]
+        self.assertEqual(state_after_ok["etag"], 'W/"adv-2"')
+        self.assertFalse(state_after_ok["active"])
+
     def test_scheduled_403_advisory_backs_off_and_recovers(self) -> None:
         self.add("o/r", GHSA_ID, kind="advisories")
         self.serve_adv(**{"o/r " + GHSA_ID: adv()})

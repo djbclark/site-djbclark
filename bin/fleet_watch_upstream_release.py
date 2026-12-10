@@ -138,6 +138,7 @@ def stamp(now):
 class Watcher:
     def __init__(self, gh=None, clock=time.time, ping=None, installed=None, ls_remote=None, include_headers=None):
         self._custom_transport = gh is not None
+        self._custom_ls_remote = ls_remote is not None
         self._include_headers = (not self._custom_transport) if include_headers is None else bool(include_headers)
         self.transport = gh or (lambda args: command(['gh', *args]))
         self.ls_remote = ls_remote if ls_remote is not None else (None if self._custom_transport else self._git_ls_remote)
@@ -205,9 +206,9 @@ class Watcher:
                 return rows
         raise ValueError('pagination exceeds budget; no complete snapshot')
 
-    def list_tags(self, repo):
-        """List upstream tag names; uses `git ls-remote --tags --refs` (0 REST calls) by default."""
-        if self.ls_remote is not None:
+    def list_tags(self, repo, private=False):
+        """List upstream tag names; uses `git ls-remote --tags --refs` (0 REST calls) for public repos."""
+        if self.ls_remote is not None and (not private or self._custom_ls_remote):
             raw_tags = self.ls_remote(repo)
             if not isinstance(raw_tags, list):
                 raise ValueError('invalid ls-remote tag list')
@@ -250,8 +251,8 @@ class Watcher:
             raise ValueError('invalid GitHub releases response')
         return batch, new_etag
 
-    def snapshot(self, repo, now, previous=None):
-        tags = self.list_tags(repo)
+    def snapshot(self, repo, now, previous=None, private=False):
+        tags = self.list_tags(repo, private=private)
         result = {}
         skipped_tags = 0
         for tag in tags:
@@ -263,12 +264,13 @@ class Watcher:
         if skipped_tags:
             print(f'upstream-release: {repo}: skipped {skipped_tags} non-conforming tag(s)', file=sys.stderr)
         prev_etag = previous.get('releases_etag') if isinstance(previous, dict) else None
+        used_ls_remote = self.ls_remote is not None and (not private or self._custom_ls_remote)
         # When tag discovery used zero-REST git ls-remote:
         # - On initial baseline (previous is None): all tags are already known; no REST needed.
         # - On steady-state checks with no unseen tags: no alert can fire; skip REST /releases.
         # - Only when an unseen tag appears do we fetch page 1 of /releases with ETag/If-None-Match.
         need_releases = True
-        if self.ls_remote is not None:
+        if used_ls_remote:
             if previous is None:
                 need_releases = False
             else:
@@ -434,7 +436,7 @@ class Watcher:
             if retry_info and not force and now < retry_info.get('next_retry_at', 0):
                 continue
             try:
-                events, new_etag = self.snapshot(repo, now, previous=previous)
+                events, new_etag = self.snapshot(repo, now, previous=previous, private=bool(row.get('private')))
                 if not dry:
                     retry_map.pop(repo, None)
                 if previous is None:
