@@ -323,7 +323,7 @@ hosts:
       - {port: 4000, bind: "127.0.0.1", owner: site, service: litellm-proxy, status: planned,
          note: "E5 LiteLLM systemd user service, loopback until authentication is configured."}
       - {port: 5071, bind: "100.82.208.87", owner: site, service: gradle-build-cache, status: active,
-         note: "FosterStack cache v0.2.2 in Podman (podman-gradle-cache.service, nixos/vps-hub/gradle-cache.nix). Tailnet only by address binding. Data in /var/lib/gradle-cache. See docs/gradle-remote-cache.md."}
+         note: "FosterStack cache v0.3.2 in Podman (podman-gradle-cache.service, nixos/vps-hub/gradle-cache.nix). Tailnet only by address binding. Data in /var/lib/gradle-cache. See docs/gradle-remote-cache.md."}
       - {port: 26369, bind: "public-iface", owner: site, service: google-proxy, status: active,
          note: "Hyades SearXNG CONNECT proxy. Ingress restricted to the Hyades egress IP. Peer is pastebin.xvm.mit.edu:26370."}
       - {port: 26368, bind: "public-iface", owner: site, service: google-proxy-home-relay, status: active,

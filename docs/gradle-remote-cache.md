@@ -9,7 +9,7 @@ disk cache and carries on.
 ## Pieces
 
 1. **Node.** [FosterStack cache](https://github.com/fosterstack/cache) (MIT, one Go binary,
-   distroless image) `ghcr.io/fosterstack/cache:0.2.2`, pinned by index digest, in rootful
+   distroless image) `ghcr.io/fosterstack/cache:0.3.2`, pinned by index digest, in rootful
    Podman on vps-hub (`nixos/vps-hub/gradle-cache.nix`: `virtualisation.oci-containers`,
    container `gradle-cache`, unit `podman-gradle-cache.service`). Runs as uid/gid 5071
    (`gradle-cache`), read-only root filesystem, `--cap-drop=ALL`, `no-new-privileges`, 1 GiB
