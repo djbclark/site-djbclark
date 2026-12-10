@@ -1,0 +1,1 @@
+- docs(home-agents): weekly lossless prune of `home-agents.md` and `cursor/home-agents.mdc` to `<=13,000B` (keeping all 48 item numbers, 59 wikilinks, and rules in step) (#PR)
