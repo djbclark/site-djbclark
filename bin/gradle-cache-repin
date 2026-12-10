@@ -135,6 +135,22 @@ def validate_key_manifest(manifest, now=None):
     return pub
 
 
+def _reject_dup_keys(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        obj[k] = v
+    return obj
+
+
+def _load_json_strict(path):
+    try:
+        return json.loads(path.read_text(), object_pairs_hook=_reject_dup_keys)
+    except (OSError, ValueError) as exc:
+        die(f"{path.name}: invalid JSON: {exc}")
+
+
 def validate_provenance_bundle(bundle, tag, digest, digests_map):
     if not isinstance(digests_map, dict):
         die("digests.json: expected JSON object")
@@ -145,11 +161,18 @@ def validate_provenance_bundle(bundle, tag, digest, digests_map):
         )
     if not isinstance(bundle, dict):
         die("provenance.bundle.json: expected JSON object")
+    if "messageSignature" in bundle:
+        die(
+            "provenance.bundle.json: unexpected messageSignature alongside dsseEnvelope"
+        )
     dsse = bundle.get("dsseEnvelope")
     if not isinstance(dsse, dict) or not isinstance(dsse.get("payload"), str):
         die("provenance.bundle.json: missing dsseEnvelope.payload")
     try:
-        payload = json.loads(base64.b64decode(dsse["payload"], validate=True))
+        payload = json.loads(
+            base64.b64decode(dsse["payload"], validate=True),
+            object_pairs_hook=_reject_dup_keys,
+        )
     except Exception as exc:
         die(f"provenance.bundle.json: invalid base64/JSON payload: {exc}")
     if not isinstance(payload, dict):
@@ -282,7 +305,7 @@ def verify(tag, digest, root_key=None, now=None):
                 str(manifest_path),
             ]
         )
-        manifest = json.loads(manifest_path.read_text())
+        manifest = _load_json_strict(manifest_path)
         release_pub = validate_key_manifest(manifest, now=now)
         rel_key_id = manifest.get("key_id")
         if not isinstance(rel_key_id, str) or not rel_key_id.strip():
@@ -301,7 +324,7 @@ def verify(tag, digest, root_key=None, now=None):
                 str(main_manifest_path),
             ]
         )
-        main_manifest = json.loads(main_manifest_path.read_text())
+        main_manifest = _load_json_strict(main_manifest_path)
         main_pub = validate_key_manifest(main_manifest, now=now)
         main_key_id = main_manifest.get("key_id")
         if not isinstance(main_key_id, str) or not main_key_id.strip():
@@ -364,10 +387,10 @@ def verify(tag, digest, root_key=None, now=None):
             ]
         )
         validate_provenance_bundle(
-            json.loads(prov_path.read_text()),
+            _load_json_strict(prov_path),
             tag=tag,
             digest=digest,
-            digests_map=json.loads(digests_path.read_text()),
+            digests_map=_load_json_strict(digests_path),
         )
 
     print(

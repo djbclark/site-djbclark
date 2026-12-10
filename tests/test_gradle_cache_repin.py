@@ -310,6 +310,17 @@ def test_validate_provenance_bundle_rejects_non_dict_payload():
         )
 
 
+def test_load_json_strict_rejects_malformed_and_duplicate_keys(tmp_path):
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json")
+    with pytest.raises(SystemExit):
+        gcr._load_json_strict(bad)
+    dup = tmp_path / "dup.json"
+    dup.write_text('{"dsseEnvelope": {}, "dsseEnvelope": {}}')
+    with pytest.raises(SystemExit):
+        gcr._load_json_strict(dup)
+
+
 def test_verify_rejects_bad_tag_and_digest():
     with pytest.raises(SystemExit):
         gcr.verify("0.3.2", SAMPLE_DIGEST)
