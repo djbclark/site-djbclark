@@ -167,11 +167,14 @@ def validate_provenance_bundle(bundle, tag, digest, digests_map):
         for s in subjects
     ):
         die(f"provenance.bundle.json: no image-production subject matching {digest}")
-    ext = (
-        payload.get("predicate", {})
-        .get("buildDefinition", {})
-        .get("externalParameters", {})
-    )
+    pred = payload.get("predicate")
+    bdef = pred.get("buildDefinition") if isinstance(pred, dict) else None
+    ext = bdef.get("externalParameters") if isinstance(bdef, dict) else None
+    if not isinstance(ext, dict):
+        die(
+            "provenance.bundle.json: missing "
+            "predicate.buildDefinition.externalParameters"
+        )
     want_ref = f"refs/tags/{tag}"
     want_wf = f"{EXPECTED_WORKFLOW_PREFIX}{want_ref}"
     if ext.get("ref") != want_ref:
