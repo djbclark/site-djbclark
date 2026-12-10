@@ -5,9 +5,9 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import os
-from pathlib import Path
 import stat
 import time
+from pathlib import Path
 
 import pytest
 import yaml
@@ -135,11 +135,27 @@ def test_resolve_root_rejects_arbitrary_tmpdir_outside_var_folders(
     # /usr exists on both macOS and Linux and is outside /var/folders/.
     monkeypatch.delenv("TMPDIR_CLEAN_ROOT", raising=False)
     monkeypatch.setenv("TMPDIR", "/usr")
+    monkeypatch.setattr(tmc, "_darwin_user_temp_dir", lambda: None)
     assert tmc._resolve_root() is None
     # Explicit override still works for tests/manual invocations.
     stray = tmp_path / "explicit-root"
     stray.mkdir()
     assert tmc._resolve_root(str(stray)) == stray.resolve()
+
+
+def test_resolve_root_falls_back_to_darwin_user_temp_dir(monkeypatch):
+    # If TMPDIR is /tmp (e.g., under Jobber/launchd), fall back to getconf
+    # DARWIN_USER_TEMP_DIR rather than failing or scanning /tmp.
+    monkeypatch.delenv("TMPDIR_CLEAN_ROOT", raising=False)
+    monkeypatch.setenv("TMPDIR", "/tmp")
+    real_darwin = tmc._darwin_user_temp_dir()
+    if real_darwin:
+        got = tmc._resolve_root()
+        assert got is not None
+        assert str(got).startswith(("/var/folders/", "/private/var/folders/"))
+    else:
+        # On Linux, getconf DARWIN_USER_TEMP_DIR is unavailable -> fail closed.
+        assert tmc._resolve_root() is None
 
 
 def test_fails_closed_when_lsof_errors(tmp_path):
@@ -154,8 +170,35 @@ def test_fails_closed_when_lsof_errors(tmp_path):
     _set_age_hours(d, 72, now)
     lsof_bin = _write_fake_lsof(tmp_path, open_files=None, rc=2)
 
-    files_n, dirs_n, nbytes, rc = tmc.clean_tmpdir(
+    files_n, _dirs_n, _nbytes, rc = tmc.clean_tmpdir(
         root, min_age_hours=24, now=now, lsof_bin=lsof_bin
+    )
+    assert rc == 1
+    assert files_n == 0
+    assert f.exists()
+
+
+def test_fails_closed_when_lsof_exits_1_with_stderr(tmp_path):
+    """Real lsof exits 1 on CLI/permission errors with stderr; must fail closed."""
+    now = time.time()
+    root = tmp_path / "user-tmp"
+    root.mkdir()
+    d = root / "tmpfail1"
+    d.mkdir()
+    f = d / "audio_old.mp3"
+    f.write_bytes(b"a" * 1000)
+    _set_age_hours(f, 72, now)
+    _set_age_hours(d, 72, now)
+
+    fake = tmp_path / "fake-lsof-err1"
+    fake.write_text(
+        "#!/usr/bin/env bash\necho 'lsof: status error on /x: Permission denied' >&2\nexit 1\n",
+        encoding="utf-8",
+    )
+    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+
+    files_n, _dirs_n, _nbytes, rc = tmc.clean_tmpdir(
+        root, min_age_hours=24, now=now, lsof_bin=str(fake)
     )
     assert rc == 1
     assert files_n == 0
@@ -182,7 +225,7 @@ def test_never_follows_symlinks_and_refuses_forbidden_roots(tmp_path):
     _set_age_hours(real_dir, 72, now)
 
     lsof_bin = _write_fake_lsof(tmp_path, open_files=None, rc=1)
-    files_n, dirs_n, _, rc = tmc.clean_tmpdir(
+    files_n, _dirs_n, _, rc = tmc.clean_tmpdir(
         root, min_age_hours=24, now=now, lsof_bin=lsof_bin
     )
     assert rc == 0
