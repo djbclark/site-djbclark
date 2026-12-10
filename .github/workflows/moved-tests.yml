@@ -1,6 +1,7 @@
 # The four tests that moved here from djbclark-ade with their skills and tools (slim-down E1, 2026-11-06):
 # nothing ran them in CI after the move (operator batch A16, approved 2026-11-07).
 # 2026-11-21: also runs tests/test_local_lsp_entries.py (the local-lsp plugin's guarded sh -c entries, ADE queue 89).
+# 2026-12-10: also runs tests/test_gradle_cache_repin.py (FosterStack Cosign root-key & SLSA verifier, #352).
 name: moved-tests
 
 on:

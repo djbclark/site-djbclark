@@ -299,6 +299,17 @@ def test_validate_provenance_bundle_rejects_non_dict_predicate():
         )
 
 
+def test_validate_provenance_bundle_rejects_non_dict_payload():
+    encoded = base64.b64encode(json.dumps(["not-a-dict"]).encode()).decode()
+    with pytest.raises(SystemExit):
+        gcr.validate_provenance_bundle(
+            {"dsseEnvelope": {"payload": encoded}},
+            tag="v0.3.2",
+            digest=SAMPLE_DIGEST,
+            digests_map={"image-production": SAMPLE_DIGEST},
+        )
+
+
 def test_verify_rejects_bad_tag_and_digest():
     with pytest.raises(SystemExit):
         gcr.verify("0.3.2", SAMPLE_DIGEST)
