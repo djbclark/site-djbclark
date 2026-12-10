@@ -157,22 +157,29 @@ def test_verify_full_flow_and_new_bundle_fallback(tmp_path, capsys):
     root_key = tmp_path / "root.pub"
     root_key.write_text(SAMPLE_PEM)
     calls = []
+    manifest_json = json.dumps(
+        {
+            "key_id": "k1",
+            "public_key": SAMPLE_PEM,
+            "valid_from": "2026-11-28T00:00:00Z",
+        }
+    )
 
     def fake_run(cmd, cwd=None, text=True, capture_output=True):
         calls.append(cmd)
         if cmd[:3] == ["gh", "release", "download"]:
             out_dir = Path(cmd[cmd.index("-D") + 1])
-            (out_dir / "release-key-manifest.json").write_text(
-                json.dumps(
-                    {"public_key": SAMPLE_PEM, "valid_from": "2026-11-28T00:00:00Z"}
-                )
-            )
+            (out_dir / "release-key-manifest.json").write_text(manifest_json)
             (out_dir / "release-key-manifest.sig").write_text("SIG")
             (out_dir / "provenance.bundle.json").write_text(json.dumps(_make_bundle()))
             (out_dir / "digests.json").write_text(
                 json.dumps({"image-production": SAMPLE_DIGEST})
             )
             return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["gh", "api"] and "release-key-manifest.json" in cmd[2]:
+            return subprocess.CompletedProcess(cmd, 0, manifest_json, "")
+        if cmd[:2] == ["gh", "api"] and "release-key-manifest.sig" in cmd[2]:
+            return subprocess.CompletedProcess(cmd, 0, "SIG", "")
         if cmd[:2] == ["cosign", "verify"] and "--new-bundle-format=false" in cmd:
             return subprocess.CompletedProcess(
                 cmd, 1, "", "no matching signatures exist"
@@ -187,6 +194,49 @@ def test_verify_full_flow_and_new_bundle_fallback(tmp_path, capsys):
     assert any("--new-bundle-format=false" in c for c in calls)
     assert any("--new-bundle-format=true" in c for c in calls)
     assert any(c[:2] == ["cosign", "verify-blob-attestation"] for c in calls)
+    assert any(
+        c[:2] == ["gh", "api"] and "release-key-manifest.json" in c[2] for c in calls
+    )
+
+
+def test_verify_rejects_key_revoked_on_main(tmp_path):
+    root_key = tmp_path / "root.pub"
+    root_key.write_text(SAMPLE_PEM)
+    rel_manifest = json.dumps(
+        {
+            "key_id": "k1",
+            "public_key": SAMPLE_PEM,
+            "valid_from": "2026-11-28T00:00:00Z",
+        }
+    )
+    revoked_main = json.dumps(
+        {
+            "key_id": "k1",
+            "public_key": SAMPLE_PEM,
+            "valid_from": "2026-11-28T00:00:00Z",
+            "revoked_at": "2026-12-09T00:00:00Z",
+        }
+    )
+
+    def fake_run(cmd, cwd=None, text=True, capture_output=True):
+        if cmd[:3] == ["gh", "release", "download"]:
+            out_dir = Path(cmd[cmd.index("-D") + 1])
+            (out_dir / "release-key-manifest.json").write_text(rel_manifest)
+            (out_dir / "release-key-manifest.sig").write_text("SIG")
+            (out_dir / "provenance.bundle.json").write_text(json.dumps(_make_bundle()))
+            (out_dir / "digests.json").write_text(
+                json.dumps({"image-production": SAMPLE_DIGEST})
+            )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["gh", "api"] and "release-key-manifest.json" in cmd[2]:
+            return subprocess.CompletedProcess(cmd, 0, revoked_main, "")
+        if cmd[:2] == ["gh", "api"] and "release-key-manifest.sig" in cmd[2]:
+            return subprocess.CompletedProcess(cmd, 0, "SIG", "")
+        return subprocess.CompletedProcess(cmd, 0, "Verified OK", "")
+
+    with mock.patch.object(gcr.subprocess, "run", side_effect=fake_run):
+        with pytest.raises(SystemExit):
+            gcr.verify("v0.3.2", SAMPLE_DIGEST, root_key=root_key, now=NOW)
 
 
 def test_verify_rejects_bad_tag_and_digest():

@@ -8,7 +8,9 @@ Commands:
   gradle-cache-repin verify TAG DIGEST
       Verify TAG/DIGEST against the pinned FosterStack release root key
       (.github/keys/fosterstack-release-key-root.pub) via Cosign:
-      1. Root-key signature and validity window of release-key-manifest.json.
+      1. Root-key signature and validity window of release-key-manifest.json
+         (both the release asset and upstream main's .github/policy copy for
+         published revocations; offline-root rollback requires out-of-band pin update).
       2. Rekor-logged image signature on ghcr.io/fosterstack/cache@DIGEST.
       3. Rekor-logged SLSA v1 provenance.bundle.json signature, subject digest,
          and release.yml tag binding, cross-checked against digests.json.
@@ -192,6 +194,27 @@ def _run_cmd(cmd, cwd=None, check=True):
     return proc
 
 
+def _fetch_main_key_manifest(out_dir):
+    """Fetch upstream main's root-signed key manifest + sig for revocations."""
+    manifest_path = out_dir / "main-release-key-manifest.json"
+    sig_path = out_dir / "main-release-key-manifest.sig"
+    for remote, dest in (
+        (".github/policy/release-key-manifest.json", manifest_path),
+        (".github/policy/release-key-manifest.sig", sig_path),
+    ):
+        proc = _run_cmd(
+            [
+                "gh",
+                "api",
+                f"repos/{UPSTREAM}/contents/{remote}?ref=main",
+                "-H",
+                "Accept: application/vnd.github.raw",
+            ]
+        )
+        dest.write_text(proc.stdout)
+    return manifest_path, sig_path
+
+
 def verify(tag, digest, root_key=None, now=None):
     if not TAG_RE.fullmatch(tag):
         die(f"bad TAG {tag!r} (expected vMAJOR.MINOR.PATCH)")
@@ -233,7 +256,11 @@ def verify(tag, digest, root_key=None, now=None):
             if not req.is_file():
                 die(f"release {tag} missing required asset {req.name}")
 
-        # 1. Verify the release signing key against our pinned offline root key.
+        # 1. Verify the release signing key against our pinned offline root key,
+        # and cross-check upstream main's root-signed manifest for published
+        # revocations of the same key_id (note: an attacker who compromises the
+        # upstream repo can still serve an older unrevoked manifest, so root-key
+        # rotation or out-of-band compromise requires updating our in-repo pin).
         _run_cmd(
             [
                 "cosign",
@@ -248,7 +275,29 @@ def verify(tag, digest, root_key=None, now=None):
         )
         manifest = json.loads(manifest_path.read_text())
         release_pub = validate_key_manifest(manifest, now=now)
-        release_pub_path = tdp / "release.rsa.pub"
+
+        main_manifest_path, main_sig_path = _fetch_main_key_manifest(tdp)
+        _run_cmd(
+            [
+                "cosign",
+                "verify-blob",
+                "--key",
+                str(root_key),
+                "--signature",
+                str(main_sig_path),
+                "--insecure-ignore-tlog",
+                str(main_manifest_path),
+            ]
+        )
+        main_manifest = json.loads(main_manifest_path.read_text())
+        if (
+            isinstance(main_manifest, dict)
+            and manifest.get("key_id")
+            and main_manifest.get("key_id") == manifest.get("key_id")
+        ):
+            validate_key_manifest(main_manifest, now=now)
+
+        release_pub_path = tdp / "release-key.pub"
         release_pub_path.write_text(release_pub)
 
         # 2. Verify the Rekor-logged OCI image signature (legacy v2 format on

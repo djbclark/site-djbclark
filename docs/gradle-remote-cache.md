@@ -118,8 +118,9 @@ session, 2026-10-15), so hits are not split across two caches.
    [release](https://github.com/fosterstack/cache/releases) to its index digest
    (`bin/gradle-cache-repin resolve`, the ghcr.io registry API), verifies it with
    `bin/gradle-cache-repin verify v<ver> <digest>` (checking the release signing key
-   manifest against our pinned offline root key `.github/keys/fosterstack-release-key-root.pub`,
-   then Cosign + Rekor verification of `ghcr.io/fosterstack/cache@<digest>` and
+   manifest from both the release and `fosterstack/cache` `main` against our pinned
+   offline root key `.github/keys/fosterstack-release-key-root.pub`, then Cosign +
+   Rekor verification of `ghcr.io/fosterstack/cache@<digest>` and
    `provenance.bundle.json` SLSA v1 digest and `release.yml` tag binding; replaces the
    pre-v0.3 `gh attestation verify` / `stage-image.yml` check), rewrites the pin
    (`nixos/vps-hub/gradle-cache.nix`, `registry/ports.yml`, item 1
@@ -135,6 +136,17 @@ session, 2026-10-15), so hits are not split across two caches.
    `bin/gradle-cache-repin verify v<ver> <digest>`, `bin/gradle-cache-repin apply <ver> <digest>`,
    commit, then promote and apply as in [nixos-in-git.md](nixos-in-git.md)
    (`git push origin master:deploy-vps-hub`, then `systemctl start nixos-upgrade` on the VPS).
+6. Pinned FosterStack root key (`.github/keys/fosterstack-release-key-root.pub`, ECDSA P-256):
+   sourced from `fosterstack/cache` tag `v0.3.2` (commit `6fc5f921a552102dce334f18f14e2a0f45ae9260`,
+   `.github/policy/release-key-root.pub`), PEM SHA-256
+   `21f88787cf676949d99bd7d12bae4a23402e25f235b565b1b3ee631f904bacd1`, DER SPKI SHA-256
+   `648bcfb5191d705cff2bdd6c9ab557edcc189ddeb457cace0ccf807267eefe98`.
+   **Threat model & rotation:** checking both the release's `release-key-manifest.json` and
+   upstream `main`'s `.github/policy/release-key-manifest.json` catches published key revocations
+   without trusting an unpinned key, but an attacker who compromises the upstream GitHub repo
+   could still serve an older unrevoked root-signed manifest. On upstream root-key rotation or
+   out-of-band compromise, verify the new key out-of-band and update or remove
+   `.github/keys/fosterstack-release-key-root.pub` via a reviewed PR.
 
 ## Pitfalls met
 
