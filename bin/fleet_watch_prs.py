@@ -387,14 +387,17 @@ class Watcher:
             args += ['-H', 'If-None-Match: ' + etag]
         args.append('repos/%s/security-advisories/%s' % (repo, ghsa))
         r = self.gh(args)
-        if r.returncode != 0:
+        status, headers, body = parse_http_response(r.stdout)
+        is_304 = (status == 304) or (
+            status is None and r.returncode != 0 and bool(re.fullmatch(r'gh:\s+HTTP 304', (r.stderr or '').strip()))
+        )
+        if r.returncode != 0 and not is_304:
             code = re.search(r'HTTP ([0-9]{3})', r.stderr or '')
             raise ValueError('advisory fetch failed: %s' % ('HTTP ' + code.group(1) if code else 'gh rc=%d' % r.returncode))
-        status, headers, body = parse_http_response(r.stdout)
         new_etag = headers.get('etag')
         if not (isinstance(new_etag, str) and ETAG_SAFE.fullmatch(new_etag)):
-            new_etag = etag if status == 304 else None
-        if status == 304:
+            new_etag = etag if is_304 else None
+        if is_304:
             return None, new_etag
         try:
             advisory = json.loads(body)

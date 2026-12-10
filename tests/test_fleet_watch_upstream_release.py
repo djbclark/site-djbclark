@@ -310,7 +310,7 @@ def test_ls_remote_zero_rest_steady_state_and_skips_nonconforming_tags(setup, ca
 
 def test_releases_page1_only_etag_and_304_free(setup):
     reg, state, data, fake, watcher, pings, run = setup
-    tags = ['v1']
+    tags = ['v1'] + [f'v-old-{i}' for i in range(99)]
     release_calls = []
     def header_gh(args):
         if args[:2] == ['api', 'rate_limit']:
@@ -318,11 +318,16 @@ def test_releases_page1_only_etag_and_304_free(setup):
         if args[0] == 'api' and any('/releases?' in a for a in args):
             release_calls.append(args)
             if '-H' in args and 'If-None-Match: W/"etag-1"' in args:
-                return 'HTTP/2 304 Not Modified\r\nETag: W/"etag-1"\r\nX-RateLimit-Remaining: 3999\r\n\r\n'
+                # Real gh exits 1 on HTTP 304 Not Modified with headers on stdout and `gh: HTTP 304` on stderr.
+                raise subprocess.CalledProcessError(
+                    1, ['gh', *args],
+                    output='HTTP/2.0 304 Not Modified\r\nETag: W/"etag-1"\r\nX-RateLimit-Remaining: 3999\r\n\r\n',
+                    stderr='gh: HTTP 304\n',
+                )
             # Return 100 items to verify we NEVER paginate to page=2.
             items = [{'tag_name': f'v-old-{i}', 'prerelease': False, 'published_at': '2026-11-18T00:00:00Z'} for i in range(99)]
             items.insert(0, {'tag_name': 'v2', 'prerelease': False, 'published_at': '2026-11-18T05:00:00Z'})
-            return 'HTTP/2 200 OK\r\nETag: W/"etag-1"\r\nX-RateLimit-Remaining: 3999\r\n\r\n' + json.dumps(items)
+            return 'HTTP/2.0 200 OK\r\nETag: W/"etag-1"\r\nX-RateLimit-Remaining: 3999\r\n\r\n' + json.dumps(items)
         return fake(args)
     w = m.Watcher(header_gh, lambda: 1800000000, pings.append, lambda row: 'n/a',
                   ls_remote=lambda repo: list(tags), include_headers=True)
@@ -334,13 +339,19 @@ def test_releases_page1_only_etag_and_304_free(setup):
     assert len(release_calls) == 1
     assert any('page=1' in a for a in release_calls[0])
     assert json.loads(state.read_text())['upstreams']['getpaseo/paseo']['releases_etag'] == 'W/"etag-1"'
-    # Another tag v3 (lightweight, no new release) sends If-None-Match and gets free 304.
-    tags.append('v3')
+    # Another tag v3 (lightweight, no new release) sends If-None-Match and handles real gh exit-1 304 cleanly.
     w.calls = 0
     w.remaining = 3999
     res_before_304 = w.fetch_releases_page1('getpaseo/paseo', etag='W/"etag-1"')
     assert res_before_304 == (None, 'W/"etag-1"')
     assert w.calls == 0 and w.remaining == 3999
+    # Full end-to-end run with lightweight tag v3 + exit-1 304 advances seen, opens issue, and records no retry failure.
+    tags.append('v3')
+    w.run(reg, state, force=True)
+    saved = json.loads(state.read_text())
+    assert 'v3' in saved['upstreams']['getpaseo/paseo']['seen']
+    assert 'getpaseo/paseo' not in saved.get('retry', {})
+    assert len(fake.created) == 2
 
 
 def test_per_repo_backoff_and_recovery(setup):

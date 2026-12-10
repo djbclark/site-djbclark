@@ -183,8 +183,13 @@ class Watcher:
         try:
             return self.transport(args)
         except subprocess.CalledProcessError as error:
-            err_text = (error.stderr or '') + ' ' + (error.stdout or '')
-            if re.search(r'API rate limit exceeded|secondary rate limit|HTTP 429', err_text, re.I):
+            out_text = error.stdout or ''
+            err_text = error.stderr or ''
+            err_status, _hdrs, _body = parse_http_response(out_text)
+            if err_status == 304 or (err_status is None and re.fullmatch(r'gh:\s+HTTP 304', err_text.strip())):
+                return out_text if err_status == 304 else 'HTTP/2.0 304 Not Modified\r\n\r\n'
+            combined = err_text + ' ' + out_text
+            if re.search(r'API rate limit exceeded|secondary rate limit|HTTP 429', combined, re.I):
                 self.remaining = 0
                 raise BudgetExceededError('GitHub rate limit exceeded') from error
             raise

@@ -49,9 +49,10 @@ if m:
     if isinstance(node, dict) and "__etag__" in node:
         etag = node["__etag__"]
         if inm and inm == etag:
-            sys.stdout.write("HTTP/2 304 Not Modified\\r\\nETag: " + etag + "\\r\\n\\r\\n")
-            sys.exit(0)
-        sys.stdout.write("HTTP/2 200 OK\\r\\nETag: " + etag + "\\r\\n\\r\\n" + json.dumps(node["__body__"]))
+            sys.stdout.write("HTTP/2.0 304 Not Modified\\r\\nETag: " + etag + "\\r\\n\\r\\n")
+            sys.stderr.write("gh: HTTP 304\\n")
+            sys.exit(1)
+        sys.stdout.write("HTTP/2.0 200 OK\\r\\nETag: " + etag + "\\r\\n\\r\\n" + json.dumps(node["__body__"]))
         sys.exit(0)
     print(json.dumps(node))
     sys.exit(0)
@@ -1059,6 +1060,8 @@ class FleetWatchDiscussionsAndWatchDir(Harness):
         self.assertEqual(self.sent(), ["advisory: https://github.com/o/r/security/advisories/%s state triage to draft" % GHSA_ID])
         state = json.loads((self.state / "prs.json").read_text())
         self.assertEqual(state["advisories"]["o/r#" + GHSA_ID]["etag"], 'W/"adv-2"')
+        # Verify 304 never caused a fetch failure entry or alert.
+        self.assertEqual(state["fetch"]["advisory:o/r#" + GHSA_ID]["fails"], 0)
 
     def test_scheduled_403_advisory_backs_off_and_recovers(self) -> None:
         self.add("o/r", GHSA_ID, kind="advisories")
