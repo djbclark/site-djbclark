@@ -13,9 +13,9 @@ without the operator's explicit go.
    in item 8 of "Steps".
 2. **Nothing outward-facing without the operator's explicit go.** Never post a
    comment, review, reaction or PR edit on `cfengine/*` or `NorthernTechHQ/*`, and
-   never push to the upstream PR's own branch: on these PRs `frdminc:<branch>` IS the
+   never push to the upstream PR's own branch: on these PRs `djbclark:<branch>` IS the
    upstream PR head, so that push updates the upstream PR. The only push you may make
-   is `<branch>-prep` to the fork (`origin` = `frdminc/core`), under item 8.
+   is `<branch>-prep` to the fork (`origin` = `djbclark/core`), under item 8.
 3. Read `~/src/cfengine-all/AGENTS.md` (the upstream review gate, the code quality
    bar, "verify by running", the cfengine-core build and gate notes; every tree's
    `AGENTS.md` is a symlink to it), then the Tier 1 pointer that `/baton` finds. Upstream readers are expert C programmers: no
@@ -69,9 +69,9 @@ without the operator's explicit go.
 8. Only if the change is exactly what the reviewer asked for or a faithful port of it:
    push the prep branch, `git push --force-with-lease origin <branch>-prep`. Fork CI
    runs only on `pull_request`, so the CI vehicle is ONE draft PR on the fork. If a
-   draft PR for `<branch>-prep` already exists (`gh pr list -R frdminc/core --head
+   draft PR for `<branch>-prep` already exists (`gh pr list -R djbclark/core --head
    <branch>-prep --state open`), the push updates it; otherwise open it:
-   `gh pr create -R frdminc/core --draft --base master --head <branch>-prep --title
+   `gh pr create -R djbclark/core --draft --base master --head <branch>-prep --title
    "CI: prep for <repo>#<n>" --body "<link to the upstream review, the one-line change,
    and: prep only; the operator pushes to the PR head>"`. Anything beyond the
    reviewer's request, or a doubt about it: push and open nothing, say so in the draft.
