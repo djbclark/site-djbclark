@@ -615,19 +615,23 @@ class Watcher:
                 return self.check()
         return self.check()
 
-    def account(self, state, key, failed, label, subject):
+    def account(self, state, key, failed, label, subject, *, backoff=True):
         """Count a fetch failure (or recovery) for `key`; ping after FAIL_FAILS_AFTER in a row, once.
-        Records exponential backoff (`next_retry_at`) used in `--scheduled` mode to prevent retry storms.
+        Records exponential backoff (`next_retry_at`) used in `--scheduled` mode to prevent retry storms
+        unless `backoff=False` (e.g. a partial GraphQL response with healthy sibling items).
         Returns 1 for a failure."""
         fetch = state['fetch'].setdefault(key, {'fails': 0, 'alerted': False})
         if failed:
             fetch['fails'] += 1
-            if re.search(r'HTTP (403|404|429)\b', failed):
-                delay = min(RETRY_HARD_BASE_SECONDS * (2 ** min(fetch['fails'] - 1, 5)), RETRY_MAX_SECONDS)
-            else:
-                delay = min(RETRY_BASE_SECONDS * (2 ** min(fetch['fails'] - 1, 6)), RETRY_MAX_SECONDS)
-            if not self.dry:
-                fetch['next_retry_at'] = self.clock() + delay
+            if backoff:
+                if re.search(r'HTTP (403|404|429)\b', failed):
+                    delay = min(RETRY_HARD_BASE_SECONDS * (2 ** min(fetch['fails'] - 1, 5)), RETRY_MAX_SECONDS)
+                else:
+                    delay = min(RETRY_BASE_SECONDS * (2 ** min(fetch['fails'] - 1, 6)), RETRY_MAX_SECONDS)
+                if not self.dry:
+                    fetch['next_retry_at'] = self.clock() + delay
+            elif not self.dry:
+                fetch.pop('next_retry_at', None)
             log_line(self.dir, 'fetch failed for %s (%d in a row): %s' % (subject, fetch['fails'], failed))
             print('%s: fetch failed for %s (%d in a row): %s' % (label, subject, fetch['fails'], failed), file=sys.stderr)
             if fetch['fails'] >= FAIL_FAILS_AFTER and not fetch['alerted'] and self.ping('%s: fetch failing for %s' % (label, subject)):
@@ -682,7 +686,12 @@ class Watcher:
                 failed = '%s: %s' % (type(error).__name__, error)
                 prs, issues, discussions = {}, {}, {}
             repo_label = 'prs' if group['prs'] else ('issues' if group['issues'] else 'discussions')
-            errors += self.account(state, repo, failed, repo_label, repo)
+            has_good_sibling = (
+                any(isinstance(v, dict) for v in prs.values())
+                or any(isinstance(v, dict) for v in issues.values())
+                or any(isinstance(v, dict) for v in discussions.values())
+            )
+            errors += self.account(state, repo, failed, repo_label, repo, backoff=not has_good_sibling)
             # Good aliases are processed even when a sibling alias was missing.
             for number in group['prs']:
                 pr = prs.get(number)

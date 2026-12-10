@@ -437,8 +437,6 @@ class Watcher:
                 continue
             try:
                 events, new_etag = self.snapshot(repo, now, previous=previous, private=bool(row.get('private')))
-                if not dry:
-                    retry_map.pop(repo, None)
                 if previous is None:
                     print(f'{repo}: baseline {len(events)} tags; no issues')
                     if not dry:
@@ -446,6 +444,7 @@ class Watcher:
                         if new_etag:
                             entry['releases_etag'] = new_etag
                         state['upstreams'][repo] = entry
+                        retry_map.pop(repo, None)
                         save(path, state)
                     continue
                 for tag in sorted(events.keys() - set(previous['seen'])):
@@ -461,6 +460,7 @@ class Watcher:
                     previous['checked_at'] = now
                     if new_etag:
                         previous['releases_etag'] = new_etag
+                    retry_map.pop(repo, None)
                     save(path, state)
             except BudgetExceededError as error:
                 errors.append(f'{repo}: {type(error).__name__} (budget held; pausing sweep)')

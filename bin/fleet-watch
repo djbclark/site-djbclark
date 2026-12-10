@@ -532,8 +532,8 @@ repo() {
     name=${r#*/}
     out=$(runb "$GH_TIMEOUT" "${FLEET_WATCH_GH:-gh}" api graphql \
       -f owner="$owner" -f repo="$name" \
-      -f query='query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){defaultBranchRef{target{oid}} releases{totalCount}}}' \
-      --jq '(.data.repository.defaultBranchRef.target.oid // "")[0:7] + "/" + (if .data.repository.releases.totalCount == null then "" else ([.data.repository.releases.totalCount, 100] | min | tostring) end)' 2>/dev/null)
+      -f query='query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){defaultBranchRef{target{oid}} releases(first:100){nodes{isDraft}}}}' \
+      --jq '(.data.repository.defaultBranchRef.target.oid // "")[0:7] + "/" + (if .data.repository.releases.nodes == null then "" else ([.data.repository.releases.nodes[] | select(.isDraft | not)] | length | tostring) end)' 2>/dev/null)
     sha=${out%%/*}
     rels=${out#*/}
   fi

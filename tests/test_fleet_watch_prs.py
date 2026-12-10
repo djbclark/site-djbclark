@@ -1121,6 +1121,23 @@ class FleetWatchDiscussionsAndWatchDir(Harness):
         self.assertEqual(r2.returncode, 0)
         self.assertEqual(len(self.gh_calls()), count1)
 
+    def test_scheduled_missing_alias_does_not_backoff_healthy_siblings(self) -> None:
+        self.add("o/r", 1, 2)
+        self.serve(**{"o/r": {1: pr(), 2: pr()}})
+        self.check(FLEET_WATCH_PRS_NOW="1800000000")
+        # PR #2 disappears (missing alias), but PR #1 is still healthy.
+        self.serve(**{"o/r": {1: pr(), 2: None}})
+        r1 = self.run_cli("--scheduled", "check", FLEET_WATCH_PRS_NOW="1800000300")
+        self.assertEqual(r1.returncode, 1)
+        fetch_state = json.loads((self.state / "prs.json").read_text())["fetch"]["o/r"]
+        self.assertEqual(fetch_state["fails"], 1)
+        self.assertNotIn("next_retry_at", fetch_state)
+        # 60s later, PR #1 gets a new comment -> NOT suppressed by backoff, pings immediately!
+        self.serve(**{"o/r": {1: pr(comments=[("c1", "alice")]), 2: None}})
+        r2 = self.run_cli("--scheduled", "check", FLEET_WATCH_PRS_NOW="1800000360")
+        self.assertEqual(r2.returncode, 1)
+        self.assertEqual(self.sent(), ["prs: https://github.com/o/r/pull/1 1 comment by alice"])
+
 
 if __name__ == "__main__":
     unittest.main()
