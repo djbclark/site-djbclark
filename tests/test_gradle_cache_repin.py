@@ -1,0 +1,196 @@
+"""Tests for bin/gradle-cache-repin (Cosign root-key + SLSA provenance verification)."""
+
+import base64
+from datetime import datetime, timezone
+import importlib.machinery
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+from unittest import mock
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = REPO_ROOT / "bin" / "gradle-cache-repin"
+
+
+def _load_module():
+    loader = importlib.machinery.SourceFileLoader("gradle_cache_repin", str(SCRIPT))
+    spec = importlib.util.spec_from_loader("gradle_cache_repin", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+gcr = _load_module()
+
+SAMPLE_DIGEST = "sha256:" + "a" * 64
+SAMPLE_PEM = "-----BEGIN PUBLIC KEY-----\nTESTKEY\n-----END PUBLIC KEY-----\n"
+NOW = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _make_bundle(tag="v0.3.2", digest=SAMPLE_DIGEST, workflow=None, pred_type=None):
+    want_ref = f"refs/tags/{tag}"
+    payload = {
+        "_type": "https://in-toto.io/Statement/v1",
+        "predicateType": pred_type or gcr.SLSA_PROVENANCE_V1,
+        "subject": [
+            {
+                "name": "image-production",
+                "digest": {"sha256": digest.removeprefix("sha256:")},
+            },
+        ],
+        "predicate": {
+            "buildDefinition": {
+                "externalParameters": {
+                    "ref": want_ref,
+                    "workflow": workflow or f"{gcr.EXPECTED_WORKFLOW_PREFIX}{want_ref}",
+                }
+            }
+        },
+    }
+    encoded = base64.b64encode(json.dumps(payload).encode()).decode()
+    return {"dsseEnvelope": {"payload": encoded}}
+
+
+def test_pinned_root_key_exists_and_is_pem():
+    assert gcr.ROOT_KEY.is_file()
+    text = gcr.ROOT_KEY.read_text()
+    assert "-----BEGIN PUBLIC KEY-----" in text
+    assert "-----END PUBLIC KEY-----" in text
+
+
+def test_validate_key_manifest_accepts_active_key():
+    manifest = {"public_key": SAMPLE_PEM, "valid_from": "2026-11-28T00:00:00Z"}
+    assert gcr.validate_key_manifest(manifest, now=NOW) == SAMPLE_PEM
+
+
+def test_validate_key_manifest_rejects_not_yet_valid():
+    manifest = {"public_key": SAMPLE_PEM, "valid_from": "2026-12-11T00:00:00Z"}
+    with pytest.raises(SystemExit):
+        gcr.validate_key_manifest(manifest, now=NOW)
+
+
+def test_validate_key_manifest_rejects_expired():
+    manifest = {
+        "public_key": SAMPLE_PEM,
+        "valid_from": "2026-11-01T00:00:00Z",
+        "valid_to": "2026-12-10T12:00:00Z",
+    }
+    with pytest.raises(SystemExit):
+        gcr.validate_key_manifest(manifest, now=NOW)
+
+
+def test_validate_key_manifest_rejects_revoked():
+    manifest = {
+        "public_key": SAMPLE_PEM,
+        "valid_from": "2026-11-01T00:00:00Z",
+        "revoked_at": "2026-12-09T00:00:00Z",
+    }
+    with pytest.raises(SystemExit):
+        gcr.validate_key_manifest(manifest, now=NOW)
+
+
+def test_validate_key_manifest_rejects_naive_timestamp():
+    manifest = {"public_key": SAMPLE_PEM, "valid_from": "2026-11-01T00:00:00"}
+    with pytest.raises(SystemExit):
+        gcr.validate_key_manifest(manifest, now=NOW)
+
+
+def test_validate_provenance_bundle_accepts_valid():
+    bundle = _make_bundle()
+    gcr.validate_provenance_bundle(
+        bundle,
+        tag="v0.3.2",
+        digest=SAMPLE_DIGEST,
+        digests_map={"image-production": SAMPLE_DIGEST},
+    )
+
+
+def test_validate_provenance_bundle_rejects_digests_json_mismatch():
+    bundle = _make_bundle()
+    with pytest.raises(SystemExit):
+        gcr.validate_provenance_bundle(
+            bundle,
+            tag="v0.3.2",
+            digest=SAMPLE_DIGEST,
+            digests_map={"image-production": "sha256:" + "b" * 64},
+        )
+
+
+def test_validate_provenance_bundle_rejects_subject_digest_mismatch():
+    bundle = _make_bundle(digest="sha256:" + "b" * 64)
+    with pytest.raises(SystemExit):
+        gcr.validate_provenance_bundle(
+            bundle,
+            tag="v0.3.2",
+            digest=SAMPLE_DIGEST,
+            digests_map={"image-production": SAMPLE_DIGEST},
+        )
+
+
+def test_validate_provenance_bundle_rejects_tag_replay():
+    bundle = _make_bundle(tag="v0.3.1")
+    with pytest.raises(SystemExit):
+        gcr.validate_provenance_bundle(
+            bundle,
+            tag="v0.3.2",
+            digest=SAMPLE_DIGEST,
+            digests_map={"image-production": SAMPLE_DIGEST},
+        )
+
+
+def test_validate_provenance_bundle_rejects_wrong_workflow():
+    wf = "https://github.com/evil/repo/.github/workflows/release.yml@refs/tags/v0.3.2"
+    bundle = _make_bundle(workflow=wf)
+    with pytest.raises(SystemExit):
+        gcr.validate_provenance_bundle(
+            bundle,
+            tag="v0.3.2",
+            digest=SAMPLE_DIGEST,
+            digests_map={"image-production": SAMPLE_DIGEST},
+        )
+
+
+def test_verify_full_flow_and_new_bundle_fallback(tmp_path, capsys):
+    root_key = tmp_path / "root.pub"
+    root_key.write_text(SAMPLE_PEM)
+    calls = []
+
+    def fake_run(cmd, cwd=None, text=True, capture_output=True):
+        calls.append(cmd)
+        if cmd[:3] == ["gh", "release", "download"]:
+            out_dir = Path(cmd[cmd.index("-D") + 1])
+            (out_dir / "release-key-manifest.json").write_text(
+                json.dumps(
+                    {"public_key": SAMPLE_PEM, "valid_from": "2026-11-28T00:00:00Z"}
+                )
+            )
+            (out_dir / "release-key-manifest.sig").write_text("SIG")
+            (out_dir / "provenance.bundle.json").write_text(json.dumps(_make_bundle()))
+            (out_dir / "digests.json").write_text(
+                json.dumps({"image-production": SAMPLE_DIGEST})
+            )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["cosign", "verify"] and "--new-bundle-format=false" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 1, "", "no matching signatures exist"
+            )
+        return subprocess.CompletedProcess(cmd, 0, "Verified OK", "")
+
+    with mock.patch.object(gcr.subprocess, "run", side_effect=fake_run):
+        gcr.verify("v0.3.2", SAMPLE_DIGEST, root_key=root_key, now=NOW)
+
+    out = capsys.readouterr().out
+    assert "Provenance verified" in out
+    assert any("--new-bundle-format=false" in c for c in calls)
+    assert any("--new-bundle-format=true" in c for c in calls)
+    assert any(c[:2] == ["cosign", "verify-blob-attestation"] for c in calls)
+
+
+def test_verify_rejects_bad_tag_and_digest():
+    with pytest.raises(SystemExit):
+        gcr.verify("0.3.2", SAMPLE_DIGEST)
+    with pytest.raises(SystemExit):
+        gcr.verify("v0.3.2", "sha256:nothex")

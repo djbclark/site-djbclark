@@ -117,9 +117,12 @@ session, 2026-10-15), so hits are not split across two caches.
    UTC; also `gh workflow run gradle-cache-repin.yml`) resolves the latest
    [release](https://github.com/fosterstack/cache/releases) to its index digest
    (`bin/gradle-cache-repin resolve`, the ghcr.io registry API), verifies it with
-   `gh attestation verify oci://ghcr.io/fosterstack/cache@<digest> --repo fosterstack/cache
-   --signer-workflow fosterstack/cache/.github/workflows/stage-image.yml --source-ref
-   refs/tags/v<ver>`, rewrites the pin (`configuration.nix`, `registry/ports.yml`, item 1
+   `bin/gradle-cache-repin verify v<ver> <digest>` (checking the release signing key
+   manifest against our pinned offline root key `.github/keys/fosterstack-release-key-root.pub`,
+   then Cosign + Rekor verification of `ghcr.io/fosterstack/cache@<digest>` and
+   `provenance.bundle.json` SLSA v1 digest and `release.yml` tag binding; replaces the
+   pre-v0.3 `gh attestation verify` / `stage-image.yml` check), rewrites the pin
+   (`nixos/vps-hub/gradle-cache.nix`, `registry/ports.yml`, item 1
    above), checks that vps-hub still evaluates with exactly that image, commits to
    `master`, and fast-forwards `deploy-vps-hub` when nothing else under `nixos/` is
    waiting (the [nixos-in-git.md](nixos-in-git.md) rule); the host's 04:00 run pulls it.
@@ -129,7 +132,7 @@ session, 2026-10-15), so hits are not split across two caches.
    A failed run, or a pin that could not be promoted, opens one issue labelled
    `gradle-cache-repin` and sends a message; it closes itself once the deploy branch
    carries the latest digest. By hand, the same steps: `bin/gradle-cache-repin resolve`,
-   the `gh attestation verify` above, `bin/gradle-cache-repin apply <ver> <digest>`,
+   `bin/gradle-cache-repin verify v<ver> <digest>`, `bin/gradle-cache-repin apply <ver> <digest>`,
    commit, then promote and apply as in [nixos-in-git.md](nixos-in-git.md)
    (`git push origin master:deploy-vps-hub`, then `systemctl start nixos-upgrade` on the VPS).
 
