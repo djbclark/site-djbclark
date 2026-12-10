@@ -41,9 +41,10 @@
 #
 # GitHub repos: FLEET_WATCH_REPOS (default "pkb-rocks/plektra", added 2026-10-06: notify
 # when Plektra, Pastiera's successor, first publishes code so the private port can move).
-# Each repo is "<head sha>/<release count>", fetched with gh at most every
-# FLEET_WATCH_REPO_INTERVAL seconds (default 3600) and cached in between; a failed fetch
-# keeps the cached value, so a network blip is not reported as a change.
+# Each repo is "<head sha>/<release count>", fetched via GraphQL (0 REST quota, capped
+# at 100 releases for continuity) at most every FLEET_WATCH_REPO_INTERVAL seconds
+# (default 3600) and cached in between; a failed fetch keeps the cached value and backs
+# off for FLEET_WATCH_REPO_INTERVAL so a network or quota blip does not retry every 5 min.
 #
 # Wedged sshd (2026-10-10): a phone's Termux sshd can wedge - listening on 8022 but
 # never accepting, the accept queue fills (Recv-Q over the backlog in ss -ltn), and
@@ -87,7 +88,8 @@
 # never carry comment or review text (third-party text: the F-CRIT-1 lesson from the paused upstream watcher below),
 # only kind, login, review state, check names and short sha, each cut to [A-Za-z0-9 ._:/#@+-] and 60 characters. A
 # PR's state advances only after its ping succeeds, so a failed ping retries next run; 6 failed fetches in a row for a
-# repo send one ping, and one more on recovery. FLEET_WATCH_GH names the gh binary. `prs check --dry-run` reads GitHub
+# repo send one ping, and one more on recovery (in --scheduled mode, exponential backoff stretches retries from 5m/15m up
+# to 6h so broken items or 403/404 advisories do not burn quota every 5 min). FLEET_WATCH_GH names the gh binary. `prs check --dry-run` reads GitHub
 # and prints what it would ping, but sends and writes nothing. It does not feed the status line.
 # The same script also watches issues and a repository security advisory (2026-11-21, operator ruling "Issues and
 # advisory"), one `fleet_watch_prs.py --scheduled` call per run for all three kinds. `fleet-watch issues add OWNER/REPO N`
@@ -509,20 +511,42 @@ PYEOF
 
 repo() {
   # "<head sha>/<releases>" for a GitHub repo, from a cache refreshed at most every REPO_INTERVAL.
-  local r=$1 cache="$STATE_DIR/repo-${1//\//_}" now sha rels
+  # Uses a single GraphQL call (0 REST core quota) and backs off for REPO_INTERVAL on failure.
+  local r=$1 cache="$STATE_DIR/repo-${1//\//_}" err_cache now out sha rels owner name
+  err_cache="$cache.err"
   now=$(gdate +%s)
   if [[ -f "$cache" ]] && ((now - $(gstat -c %Y "$cache") < REPO_INTERVAL)); then
     cat "$cache"
     return
   fi
-  sha=$(runb "$GH_TIMEOUT" gh api "repos/$r/commits?per_page=1" --jq '.[0].sha[0:7]' 2>/dev/null)
-  rels=$(runb "$GH_TIMEOUT" gh api "repos/$r/releases?per_page=100" --jq 'length' 2>/dev/null)
-  if [[ -n "$sha" && -n "$rels" ]]; then
+  if [[ -f "$err_cache" ]] && ((now - $(gstat -c %Y "$err_cache") < REPO_INTERVAL)); then
+    if [[ -f "$cache" ]]; then
+      cat "$cache"
+    else
+      echo "unknown"
+    fi
+    return
+  fi
+  if [[ "$r" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    owner=${r%%/*}
+    name=${r#*/}
+    out=$(runb "$GH_TIMEOUT" "${FLEET_WATCH_GH:-gh}" api graphql \
+      -f owner="$owner" -f repo="$name" \
+      -f query='query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){defaultBranchRef{target{oid}} releases(first:100){nodes{isDraft}}}}' \
+      --jq '(.data.repository.defaultBranchRef.target.oid // "")[0:7] + "/" + (if .data.repository.releases.nodes == null then "" else ([.data.repository.releases.nodes[] | select(.isDraft | not)] | length | tostring) end)' 2>/dev/null)
+    sha=${out%%/*}
+    rels=${out#*/}
+  fi
+  if [[ "$out" == */* && "$sha" =~ ^[0-9a-f]{7}$ && "$rels" =~ ^[0-9]+$ ]]; then
+    rm -f "$err_cache"
     echo "$sha/$rels" | gtee "$cache"
-  elif [[ -f "$cache" ]]; then
-    cat "$cache"
   else
-    echo "unknown"
+    touch "$err_cache" 2>/dev/null || true
+    if [[ -f "$cache" ]]; then
+      cat "$cache"
+    else
+      echo "unknown"
+    fi
   fi
 }
 
