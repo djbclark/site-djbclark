@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from test_paseo_local_upgrade import plu, make_app, Fake, touched, expected_managed_plugins, HELPER_REL, fake_process_observation, vnode_output
-from paseo_upgrade_policy import Hold, bundle_sha256, grant, marker
+from paseo_upgrade_policy import Hold, bundle_sha256
 
 
 def policy(target, old, generation=1, operation="activate"):

@@ -545,7 +545,17 @@ def verify_executable(ctx, status):
             raise Hold("loaded executable vnode differs from qualified disk artifact")
         after = ctx.executable_reader(pid)
         current = actual.stat()
-        stamp = lambda value: (value.st_dev, value.st_ino, value.st_mode, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+
+        def stamp(value):
+            return (
+                value.st_dev,
+                value.st_ino,
+                value.st_mode,
+                value.st_size,
+                value.st_mtime_ns,
+                value.st_ctime_ns,
+            )
+
         if after != before or stamp(current) != stamp(disk) or (ctx.verified_executable and ctx.verified_executable != before):
             raise Hold("executable or process start identity changed")
         fresh = daemon_status(ctx)

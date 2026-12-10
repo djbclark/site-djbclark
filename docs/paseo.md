@@ -194,8 +194,8 @@ revocation, retained artifacts, recovery and END response uncertainty. Shared
 Unicode hash parity runs the installer Python encoder, the desktop Python
 reference and a snapshot of the actual desktop TypeScript encoder against the
 same fixture (including astral/private-use characters, links and empty dirs).
-No local pytest or Mac build is part of this change. Dry-run creates no state,
-logs or lock directory and never reserves or mutates the application.
+Dry-run creates no state, logs or lock directory and never reserves or mutates
+the application.
 
 ### Managed plugin cohort release gate
 
