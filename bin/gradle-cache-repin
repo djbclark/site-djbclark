@@ -17,7 +17,8 @@ Commands:
   gradle-cache-repin current
       The pin in nixos/vps-hub/gradle-cache.nix: prints version=, digest=.
   gradle-cache-repin apply VERSION DIGEST
-      Rewrite the pin (gradle-cache.nix, ports.yml, docs/gradle-remote-cache.md).
+      Rewrite the pin (gradle-cache.nix, registry/ports.yml,
+      docs/gradle-remote-cache.md).
       Prints changed=true|false and old_version=, old_digest=.
 
 Stdlib only (runs on a bare GitHub runner and Mac; `verify` uses `gh` and `cosign`).
@@ -161,9 +162,10 @@ def validate_provenance_bundle(bundle, tag, digest, digests_map):
         )
     if not isinstance(bundle, dict):
         die("provenance.bundle.json: expected JSON object")
-    if "messageSignature" in bundle:
+    if "messageSignature" in bundle or "base64Signature" in bundle:
         die(
-            "provenance.bundle.json: unexpected messageSignature alongside dsseEnvelope"
+            "provenance.bundle.json: unexpected non-DSSE signature field "
+            "alongside dsseEnvelope"
         )
     dsse = bundle.get("dsseEnvelope")
     if not isinstance(dsse, dict) or not isinstance(dsse.get("payload"), str):
@@ -372,6 +374,8 @@ def verify(tag, digest, root_key=None, now=None):
                 die(f"cosign verify failed for {image_ref}: {detail}")
 
         # 3. Verify the Rekor-logged SLSA v1 provenance attestation and claims.
+        # Pin --new-bundle-format=true so Cosign parses the protobuf Sigstore
+        # bundle strictly via protojson (no legacy LocalSignedPayload fallback).
         _run_cmd(
             [
                 "cosign",
@@ -380,6 +384,7 @@ def verify(tag, digest, root_key=None, now=None):
                 str(release_pub_path),
                 "--bundle",
                 str(prov_path),
+                "--new-bundle-format=true",
                 "--type",
                 SLSA_PROVENANCE_V1,
                 "--check-claims=false",

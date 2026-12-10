@@ -193,7 +193,11 @@ def test_verify_full_flow_and_new_bundle_fallback(tmp_path, capsys):
     assert "Provenance verified" in out
     assert any("--new-bundle-format=false" in c for c in calls)
     assert any("--new-bundle-format=true" in c for c in calls)
-    assert any(c[:2] == ["cosign", "verify-blob-attestation"] for c in calls)
+    assert any(
+        c[:2] == ["cosign", "verify-blob-attestation"]
+        and "--new-bundle-format=true" in c
+        for c in calls
+    )
     assert any(
         c[:2] == ["gh", "api"] and "release-key-manifest.json" in c[2] for c in calls
     )
