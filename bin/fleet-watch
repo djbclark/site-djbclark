@@ -1039,13 +1039,15 @@ upr_busy() {
       return 0
     fi
   fi
-  # Native workers create no bigteam job record. Hold on lookup failures, too.
-  local native rc
-  native=$(runb 30 "$PY3" "$FLEET_PASEO_SEND" upstream-busy --task "$UPR_BASE" --max-age "$((UPSTREAM_TIMEOUT + 1200))" 2>&1)
-  rc=$?
-  if ((rc != 10)); then  # only the helper's FREE code releases; a crash (rc 1) holds
-    echo "${native:-native Paseo worker lookup failed (rc=$rc)}"
-    return 0
+  # Native workers create no bigteam record. Hold on lookup failures in native mode.
+  if [[ -z "$UPSTREAM_DISPATCH" ]]; then
+    local native rc
+    native=$(runb 30 "$PY3" "$FLEET_PASEO_SEND" upstream-busy --task "$UPR_BASE" --max-age "$((UPSTREAM_TIMEOUT + 1200))" 2>&1)
+    rc=$?
+    if ((rc != 10)); then  # only the helper's FREE code releases; a crash (rc 1) holds
+      echo "${native:-native Paseo worker lookup failed (rc=$rc)}"
+      return 0
+    fi
   fi
   now=$(gdate +%s)
   for f in "$BIGTEAM_ROOT/$UPR_BASE"/jobs/*.json; do
@@ -2477,8 +2479,8 @@ PY
 
 check() {
   local agents builds deploys parts=() h sshdk=""
-  # Active running Paseo agents via native fleet_watch_paseo.py
-  agents=$("$PY3" "$FLEET_PASEO_SEND" agents 2>/dev/null || echo 0)
+  # The agent itself (uv's python running acp-run), not the shell or uv wrapper around it.
+  agents=$(count 'bin/python[0-9.]* [^ ]*/site-private(-djbclark)?/bin/acp-run ')
   # A running build, not an idle Gradle daemon left over from an earlier one.
   builds=$(count 'GradleWrapperMain')
   deploys=$(count 'deploy_fleet.py')

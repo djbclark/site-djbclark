@@ -636,19 +636,6 @@ def clean_env():
     return {k: v for k, v in os.environ.items() if k not in AMBIENT_PASEO_ENV}
 
 
-def count_running_agents(cli=None):
-    cli = cli or _resolve_cli_bin()
-    try:
-        rows = call(cli, "ls", "-g", "--background", "--json", env=clean_env())
-        if isinstance(rows, dict):
-            rows = rows.get("agents")
-        if isinstance(rows, list):
-            return sum(1 for a in rows if isinstance(a, dict) and a.get("status") == "running")
-    except Exception:
-        pass
-    return 0
-
-
 def age_seconds(created):
     """Seconds since an ISO-8601 createdAt (agent inspect's CreatedAt); None when unreadable."""
     try:
@@ -710,30 +697,33 @@ def upstream_busy(task, max_age=None):
 
 
 def check_headroom(min_headroom=10.0):
-    if min_headroom <= 0:
-        return
     aiuse_bin = os.environ.get("FLEET_WATCH_AIUSE") or shutil.which("aiuse") or str(Path.home() / ".local/bin/aiuse")
-    if not aiuse_bin or not Path(aiuse_bin).exists():
-        return
     try:
         res = subprocess.run([aiuse_bin, "--available", "--json"], capture_output=True, text=True, timeout=20)
-        if res.returncode == 0 and res.stdout.strip():
-            data = json.loads(res.stdout)
-            pools = data.get("available") if isinstance(data, dict) else []
-            has_pool = any(
-                isinstance(p, dict) and p.get("provider") == "claude"
-                and p.get("pool_family") != "fable" and p.get("usable_now") is True
-                and (p.get("headroom_percent") or 0) >= min_headroom
-                for p in pools
-            )
-            if not has_pool and len(pools) > 0:
-                raise QuotaUnavailable(f"no Claude pool with {min_headroom}% headroom left")
-        elif res.returncode == 3:
-            raise QuotaUnavailable("aiuse: nothing usable")
-    except QuotaUnavailable:
-        raise
-    except Exception:
-        pass
+    except (OSError, UnicodeError, subprocess.TimeoutExpired) as error:
+        raise QuotaUnavailable(f"aiuse unavailable: {error}") from error
+    if res.returncode:
+        raise QuotaUnavailable(f"aiuse exited {res.returncode}")
+    try:
+        data = json.loads(res.stdout)
+    except ValueError as error:
+        raise QuotaUnavailable("aiuse returned invalid JSON") from error
+    pools = data.get("available") if isinstance(data, dict) else None
+    if not isinstance(pools, list) or not pools:
+        raise QuotaUnavailable("aiuse returned no available pools")
+    for pool in pools:
+        if not isinstance(pool, dict):
+            continue
+        headroom = pool.get("headroom_percent")
+        if (
+            pool.get("provider") == "claude"
+            and pool.get("pool_family") != "fable"
+            and pool.get("usable_now") is True
+            and type(headroom) in (int, float)
+            and min_headroom <= headroom < float("inf")
+        ):
+            return
+    raise QuotaUnavailable(f"no Claude pool with {min_headroom}% headroom left")
 
 
 def resolve_workspace(cli, target_dir, explicit=None):
@@ -899,13 +889,10 @@ def worker_main():
         parser.add_argument("--max-age", type=float, default=None, help="seconds before a running worker is reported overdue")
         opts = parser.parse_args()
         return upstream_busy(opts.task, opts.max_age)
-    elif len(sys.argv) > 1 and sys.argv[1] in ("agents", "count-agents"):
-        print(count_running_agents())
-        return 0
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ("dispatch", "upstream-busy", "agents", "count-agents"):
+    if len(sys.argv) > 1 and sys.argv[1] in ("dispatch", "upstream-busy"):
         return worker_main()
     parser = argparse.ArgumentParser(description=__doc__)
     if len(sys.argv) > 1 and sys.argv[1] == "send":

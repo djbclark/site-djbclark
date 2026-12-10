@@ -1058,8 +1058,8 @@ class NativeDispatch(unittest.TestCase):
             self.assertFalse((Path(td) / "typo").exists())
 
     def test_dispatch_missing_brief_raises(self):
-        with self.assertRaises(ValueError):
-            SENDER.dispatch(name="w", brief="/nonexistent/brief.md", min_headroom=0)
+        with patch.object(SENDER, "check_headroom"), self.assertRaisesRegex(ValueError, "brief file does not exist"):
+            SENDER.dispatch(name="w", brief="/nonexistent/brief.md")
 
     def test_dispatch_failure_raises(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1072,39 +1072,34 @@ class NativeDispatch(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     SENDER.dispatch(name="w", brief=str(brief), min_headroom=0)
 
-    def test_check_headroom_raises_when_insufficient(self):
-        aiuse_data = {"available": [
-            {"provider": "claude", "pool_family": "default", "usable_now": True, "headroom_percent": 5.0}
-        ]}
-        proc = subprocess.CompletedProcess(["aiuse"], 0, json.dumps(aiuse_data), "")
-        with patch.object(SENDER.shutil, "which", return_value="/bin/aiuse"), \
-             patch("pathlib.Path.exists", return_value=True), \
-             patch.object(SENDER.subprocess, "run", return_value=proc):
+    def test_check_headroom_requires_usable_quota(self):
+        pool = {
+            "provider": "claude",
+            "pool_family": "default",
+            "usable_now": True,
+            "headroom_percent": 10.0,
+        }
+        usable = json.dumps({"available": [pool]})
+        for rc, stdout in (
+            (1, usable),
+            (3, ""),
+            (0, "not json"),
+            (0, '{"available": []}'),
+            (0, '{"available": null}'),
+            (0, json.dumps({"available": [dict(pool, headroom_percent="90")]})),
+            (0, json.dumps({"available": [dict(pool, headroom_percent=5.0)]})),
+        ):
+            with self.subTest(rc=rc, stdout=stdout):
+                result = subprocess.CompletedProcess(["aiuse"], rc, stdout, "")
+                with patch.object(SENDER.subprocess, "run", return_value=result):
+                    with self.assertRaises(SENDER.QuotaUnavailable):
+                        SENDER.check_headroom()
+
+        result = subprocess.CompletedProcess(["aiuse"], 0, usable, "")
+        with patch.object(SENDER.subprocess, "run", return_value=result):
+            SENDER.check_headroom()
+
+    def test_check_headroom_refuses_missing_aiuse(self):
+        with patch.object(SENDER.subprocess, "run", side_effect=FileNotFoundError("aiuse")):
             with self.assertRaises(SENDER.QuotaUnavailable):
-                SENDER.check_headroom(min_headroom=10.0)
-
-
-class AgentCounting(unittest.TestCase):
-    def test_count_running_agents(self):
-        rows = [
-            {"id": "a1", "status": "running"},
-            {"id": "a2", "status": "idle"},
-            {"id": "a3", "status": "running"},
-            {"id": "a4", "status": "archived"},
-        ]
-        with patch.object(SENDER, "call", return_value=rows):
-            self.assertEqual(SENDER.count_running_agents(), 2)
-
-    def test_count_lists_non_archived_global_with_background(self):
-        with patch.object(SENDER, "call", return_value=[{"status": "running"}]) as call:
-            self.assertEqual(SENDER.count_running_agents(), 1)
-        self.assertEqual(call.call_args.args[1:4], ("ls", "-g", "--background"))
-
-    def test_count_running_agents_handles_dict_envelope(self):
-        data = {"agents": [{"id": "a1", "status": "running"}]}
-        with patch.object(SENDER, "call", return_value=data):
-            self.assertEqual(SENDER.count_running_agents(), 1)
-
-    def test_count_running_agents_failure_returns_zero(self):
-        with patch.object(SENDER, "call", side_effect=OSError("CLI not found")):
-            self.assertEqual(SENDER.count_running_agents(), 0)
+                SENDER.check_headroom(min_headroom=0)

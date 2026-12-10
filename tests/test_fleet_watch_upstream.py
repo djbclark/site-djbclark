@@ -249,7 +249,8 @@ class UpstreamWatch(Harness):
     def test_legacy_fleet_watch_dispatch_backward_compat(self) -> None:
         self.seed()
         self.new_review()
-        self.assertEqual(self.run_fw(FLEET_WATCH_DISPATCH=str(self.bin / "acp-dispatch")).returncode, 0)
+        self.assertEqual(self.run_fw(FLEET_WATCH_DISPATCH=str(self.bin / "acp-dispatch"),
+                                   FLEET_WATCH_PASEO=str(self.bin / "missing-paseo")).returncode, 0)
         (line,) = self.dispatches()
         for word in ("claude", "--model sonnet", "--task upstream-pr", "--detach", "--no-wait", "-C "):
             self.assertIn(word, line)
