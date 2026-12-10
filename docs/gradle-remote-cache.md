@@ -141,12 +141,13 @@ session, 2026-10-15), so hits are not split across two caches.
    `.github/policy/release-key-root.pub`), PEM SHA-256
    `21f88787cf676949d99bd7d12bae4a23402e25f235b565b1b3ee631f904bacd1`, DER SPKI SHA-256
    `648bcfb5191d705cff2bdd6c9ab557edcc189ddeb457cace0ccf807267eefe98`.
-   **Threat model & rotation:** checking both the release's `release-key-manifest.json` and
-   upstream `main`'s `.github/policy/release-key-manifest.json` catches published key revocations
-   without trusting an unpinned key, but an attacker who compromises the upstream GitHub repo
-   could still serve an older unrevoked root-signed manifest. On upstream root-key rotation or
-   out-of-band compromise, verify the new key out-of-band and update or remove
-   `.github/keys/fosterstack-release-key-root.pub` via a reviewed PR.
+   **Threat model & rotation:** `verify` requires both the release's
+   `release-key-manifest.json` and upstream `main`'s `.github/policy/release-key-manifest.json`
+   to be root-signed, active, and carry the same `key_id` and public key, catching published
+   key revocations and rotations fail-closed. An attacker who compromises the upstream GitHub
+   repo could still serve an older unrevoked root-signed manifest on both `main` and a release,
+   so on upstream root-key rotation or out-of-band compromise, verify the new key out-of-band
+   and update or remove `.github/keys/fosterstack-release-key-root.pub` via a reviewed PR.
 
 ## Pitfalls met
 
