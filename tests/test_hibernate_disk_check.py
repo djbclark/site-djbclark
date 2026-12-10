@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import shutil
 import stat
 import subprocess
 from pathlib import Path
@@ -62,11 +63,27 @@ fi
         f"#!/usr/bin/env bash\nexit {0 if pgrep_busy else 1}\n",
     )
 
-    for tool in ("npm", "go", "pnpm", "brew", "osascript", "hermes", "hermes-ping"):
+    for tool in (
+        "npm",
+        "go",
+        "pnpm",
+        "brew",
+        "osascript",
+        "hermes",
+        "hermes-ping",
+        "tmpdir-media-clean",
+    ):
         _write_exe(
             fake_bin / tool,
             f'#!/usr/bin/env bash\necho "{tool} $*" >> "{log_file}"\n',
         )
+
+    for gnu_name, std_name in (("gawk", "awk"), ("gdate", "date")):
+        if not shutil.which(gnu_name):
+            _write_exe(
+                fake_bin / gnu_name,
+                f'#!/usr/bin/env bash\nexec {std_name} "$@"\n',
+            )
 
     _write_exe(
         fake_bin / "kiri",
@@ -118,6 +135,7 @@ echo "paseo $*" >> "{log_file}"
     env["PASEO_BIN"] = str(fake_bin / "paseo")
     env["HERMES_PING_BIN"] = str(fake_bin / "hermes-ping")
     env["HERMES_BIN"] = str(fake_bin / "hermes")
+    env["TMPDIR_MEDIA_CLEAN_BIN"] = str(fake_bin / "tmpdir-media-clean")
     env["HERMES_TO"] = "telegram:test:1"
     return env, log_file
 
@@ -153,6 +171,7 @@ def test_tier1_reclaim_recovers_without_tier2_escalation(tmp_path: Path) -> None
     assert "pnpm store prune" in calls
     assert "brew cleanup -s" in calls
     assert "kiri storage reclaim" in calls
+    assert "tmpdir-media-clean" in calls
     assert "paseo send" not in calls
     assert "hermes-ping" not in calls
 

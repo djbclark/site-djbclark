@@ -53,7 +53,8 @@ FORBIDDEN_ROOTS = frozenset(
 
 
 def _resolve_root(explicit: str | None = None) -> Path | None:
-    raw = explicit or os.environ.get("TMPDIR_CLEAN_ROOT") or os.environ.get("TMPDIR")
+    override = explicit or os.environ.get("TMPDIR_CLEAN_ROOT")
+    raw = override or os.environ.get("TMPDIR")
     if not raw:
         try:
             proc = subprocess.run(
@@ -75,6 +76,15 @@ def _resolve_root(explicit: str | None = None) -> Path | None:
     home = Path.home().resolve()
     if str(resolved) in FORBIDDEN_ROOTS or resolved == home:
         return None
+    # Without an explicit --root/TMPDIR_CLEAN_ROOT override, require macOS's
+    # per-user temp tree (/var/folders/... or /private/var/folders/...) so a
+    # stray TMPDIR pointing at ~/Downloads or /Users can never be scanned.
+    if not override:
+        rstr = str(resolved)
+        if not (
+            rstr.startswith("/var/folders/") or rstr.startswith("/private/var/folders/")
+        ):
+            return None
     return resolved
 
 
@@ -108,13 +118,13 @@ def _open_paths(candidates: list[Path], lsof_bin: str) -> set[str] | None:
             )
         except (OSError, subprocess.SubprocessError):
             return None
-        # lsof exits 0 when matches found, 1 when no process holds any listed file.
-        if proc.returncode == 0:
+        # Real lsof exits 0 when ALL listed paths are open, and 1 when ANY
+        # listed path is not open (while still printing open matches on stdout).
+        # Parse stdout on rc in (0, 1); fail closed on any other exit code.
+        if proc.returncode in (0, 1):
             for line in proc.stdout.splitlines():
                 if line.startswith("n") and len(line) > 1:
                     opened.add(os.path.realpath(line[1:]))
-        elif proc.returncode == 1 and not proc.stdout.strip():
-            continue
         else:
             return None
     return opened

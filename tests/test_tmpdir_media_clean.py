@@ -96,25 +96,50 @@ def test_cleans_old_orphaned_media_and_preserves_recent_and_non_media(tmp_path):
     assert other_mp3.exists()
 
 
-def test_skips_open_files_from_lsof(tmp_path):
+def test_skips_open_files_from_lsof_even_with_rc1_mixed_chunk(tmp_path):
+    """Real lsof exits 1 when any listed file isn't open, while printing open ones."""
     now = time.time()
     root = tmp_path / "user-tmp"
     root.mkdir()
-    d = root / "tmpopen"
+    d = root / "tmpmixed"
     d.mkdir()
-    f = d / "audio_live.webm"
-    f.write_bytes(b"a" * 1000)
-    _set_age_hours(f, 72, now)
+    f_open = d / "audio_live.webm"
+    f_open.write_bytes(b"a" * 1000)
+    f_closed = d / "audio_stale.mp3"
+    f_closed.write_bytes(b"b" * 2048)
+    _set_age_hours(f_open, 72, now)
+    _set_age_hours(f_closed, 72, now)
     _set_age_hours(d, 72, now)
-    lsof_bin = _write_fake_lsof(tmp_path, open_files=[f])
+
+    fake = tmp_path / "fake-lsof-mixed"
+    fake.write_text(
+        f"#!/usr/bin/env bash\nprintf 'p123\\nn{f_open.resolve()}\\n'\nexit 1\n",
+        encoding="utf-8",
+    )
+    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
 
     files_n, dirs_n, nbytes, rc = tmc.clean_tmpdir(
-        root, min_age_hours=24, now=now, lsof_bin=lsof_bin
+        root, min_age_hours=24, now=now, lsof_bin=str(fake)
     )
     assert rc == 0
-    assert files_n == 0
+    assert files_n == 1
     assert dirs_n == 0
-    assert f.exists()
+    assert nbytes == 2048
+    assert f_open.exists()
+    assert not f_closed.exists()
+
+
+def test_resolve_root_rejects_arbitrary_tmpdir_outside_var_folders(
+    tmp_path, monkeypatch
+):
+    # /usr exists on both macOS and Linux and is outside /var/folders/.
+    monkeypatch.delenv("TMPDIR_CLEAN_ROOT", raising=False)
+    monkeypatch.setenv("TMPDIR", "/usr")
+    assert tmc._resolve_root() is None
+    # Explicit override still works for tests/manual invocations.
+    stray = tmp_path / "explicit-root"
+    stray.mkdir()
+    assert tmc._resolve_root(str(stray)) == stray.resolve()
 
 
 def test_fails_closed_when_lsof_errors(tmp_path):
